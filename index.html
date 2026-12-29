@@ -17,6 +17,9 @@
     </style>
 </head>
 <body>
+    <!-- Embedded copy of the aircraft model so the game runs from a plain
+         double-click (file:// pages cannot fetch local .glb files). -->
+    <script src="model.js"></script>
     <script type="importmap">
     {
         "imports": {
@@ -42,7 +45,7 @@
             0.1,
             20000
         );
-        camera.position.set(60, 20, -100); // pulled far back to frame the jumbo
+        camera.position.set(34, 12, -52); // framing the parked jet
 
         // ---------- Renderer ----------
         const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -59,8 +62,7 @@
         const controls = new OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
         controls.maxPolarAngle = Math.PI / 2 - 0.02; // never go below the ground
-        controls.target.set(0, 6, 0);
-        controls.enabled = false; // the chase camera takes over once flying
+        controls.target.set(0, 4, 0);
 
         // ---------- Lights ----------
         const hemisphere = new THREE.HemisphereLight(0xffffff, 0x99aa77, 0.6);
@@ -162,206 +164,77 @@
         ground.receiveShadow = true;
         scene.add(ground);
 
-        // ---------- Aircraft: the jumbo wide-body airliner from this folder ----------
-        const MODEL_FILE = 'jumbo-wide-body-airliner.glb';
-        const MODEL_LENGTH = 60; // metres, nose to tail
-        const NOSE_FLIP = Math.PI; // this model's nose points +Z in its file; flight uses -Z
-        const MODEL_YAW = 0;       // starting heading
+        // ---------- Aircraft: the rigged passenger jet from this folder ----------
+        const MODEL_SRC = window.EMBEDDED_MODEL || 'model.glb';
+        let aircraftMixer = null; // drives the model's own animation clip
 
         new GLTFLoader().load(
-            MODEL_FILE,
+            MODEL_SRC,
             (gltf) => {
-                // Wrap the model in a group: the flight model drives the group,
-                // while the model inside is flipped so its nose (which points
-                // +Z in the file) lines up with flight-forward (-Z). Rotating
-                // the model alone would just spin the flight frame with it.
                 const model = gltf.scene;
-                model.rotation.y = NOSE_FLIP;
+
+                // The exporter baked the assembled pose — plus working ailerons,
+                // elevators, rudder and spinning fans — into one clip. Apply its
+                // first frame so the aircraft is assembled before we measure it,
+                // then keep it playing to demo what can move.
+                const mixer = new THREE.AnimationMixer(model);
+                mixer.clipAction(gltf.animations[0]).play();
+                mixer.update(0);
+                aircraftMixer = mixer;
+
                 const aircraftGroup = new THREE.Group();
                 aircraftGroup.add(model);
 
-                // normalize size: scale so the longest dimension is MODEL_LENGTH
-                const box = new THREE.Box3().setFromObject(aircraftGroup);
-                const size = box.getSize(new THREE.Vector3());
-                aircraftGroup.scale.setScalar(MODEL_LENGTH / Math.max(size.x, size.y, size.z));
+                // Orient by measurement, not assumption: the longest overall
+                // axis is the fuselage, the fin marks "up", and the nose is
+                // the end away from the fin.
+                const axes = ['x', 'y', 'z'];
+                const overall = new THREE.Box3().setFromObject(aircraftGroup);
+                const size = overall.getSize(new THREE.Vector3());
+                const lengthAxis = axes.reduce((a, b) => (size[a] >= size[b] ? a : b));
 
-                // re-center over the origin and sit the lowest point on the ground
+                let finNode = null;
+                model.traverse((o) => { if (!finNode && o.name === 'fin') finNode = o; });
+                const finBox = new THREE.Box3().setFromObject(finNode);
+                const finSize = finBox.getSize(new THREE.Vector3());
+                const upAxis = axes.reduce((a, b) => (finSize[a] >= finSize[b] ? a : b));
+                const spanAxis = axes.find((a) => a !== lengthAxis && a !== upAxis);
+
+                const finCenter = finBox.getCenter(new THREE.Vector3());
+                const center = overall.getCenter(new THREE.Vector3());
+                const noseSign = Math.sign(finCenter[lengthAxis] - center[lengthAxis]) || 1; // tail sits toward the fin
+                const upSign = Math.sign(finCenter[upAxis] - center[upAxis]) || 1;
+
+                // map: fuselage(nose) -> -Z, fin direction -> +Y, span -> X
+                const img = { x: null, y: null, z: null };
+                const dir = new THREE.Vector3();
+                dir[lengthAxis] = noseSign; img[lengthAxis] = dir.clone(); // +axis -> +Z*sign
+                dir.set(0, 0, 0); dir[upAxis] = upSign; img[upAxis] = dir.clone(); // +axis -> +Y*sign
+                img[spanAxis] = new THREE.Vector3().crossVectors(img[lengthAxis], img[upAxis]);
+                model.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(img.x, img.y, img.z));
+                console.log('oriented:', { lengthAxis, upAxis, spanAxis, noseSign, upSign });
+
+                // normalize size, center over the origin, sit on the grass
+                aircraftGroup.scale.setScalar(40 / size[lengthAxis]); // ~40 m fuselage
                 const fitted = new THREE.Box3().setFromObject(aircraftGroup);
-                const center = fitted.getCenter(new THREE.Vector3());
-                aircraftGroup.position.x -= center.x;
-                aircraftGroup.position.z -= center.z;
+                const fitCenter = fitted.getCenter(new THREE.Vector3());
+                aircraftGroup.position.x -= fitCenter.x;
+                aircraftGroup.position.z -= fitCenter.z;
                 aircraftGroup.position.y -= fitted.min.y;
 
                 model.traverse((obj) => {
                     if (obj.isMesh) {
-                        // bare-bones exports sometimes ship without normals
-                        if (!obj.geometry.attributes.normal) {
-                            obj.geometry.computeVertexNormals();
-                        }
+                        if (!obj.geometry.attributes.normal) obj.geometry.computeVertexNormals();
                         obj.castShadow = true;
                         obj.receiveShadow = true;
                     }
                 });
 
                 scene.add(aircraftGroup);
-
-                // hand the aircraft over to the flight model
-                aircraft = aircraftGroup;
-                flight.pos.copy(aircraftGroup.position);
-                groundY = aircraftGroup.position.y;
-                flight.yaw = MODEL_YAW;
             },
             undefined,
-            (err) => console.error('Failed to load', MODEL_FILE, err)
+            (err) => console.error('Failed to load the model:', err)
         );
-
-        // ---------- Flight model ----------
-        // Scroll wheel: throttle up/down. Mouse position: steer, relative to
-        // the center of the screen (mouse above center = nose up, etc.).
-        let aircraft = null;
-        let groundY = 0;
-        const flight = {
-            pos: new THREE.Vector3(),
-            speed: 0,
-            throttle: 0,
-            pitch: 0,
-            roll: 0,
-            yaw: 0
-        };
-        let mouseX = 0, mouseY = 0;
-
-        // hold left click and drag to look around the plane;
-        // steering freezes while dragging, the view stays where
-        // you leave it, and double-click snaps back to the tail
-        let looking = false;
-        let lookYaw = 0, lookPitch = 0;
-        let lastX = 0, lastY = 0;
-
-        window.addEventListener('mousedown', (e) => {
-            if (e.button === 0) {
-                looking = true;
-                lastX = e.clientX;
-                lastY = e.clientY;
-            }
-        });
-        window.addEventListener('mouseup', (e) => {
-            if (e.button === 0) {
-                looking = false;
-                // re-anchor steering where the cursor ended up: neutral here
-                steerAnchorX = e.clientX;
-                steerAnchorY = e.clientY;
-                mouseX = 0;
-                mouseY = 0;
-            }
-        });
-        window.addEventListener('dblclick', () => {
-            lookYaw = 0;
-            lookPitch = 0;
-        });
-
-        // steering reads the cursor offset from a neutral "anchor" point —
-        // screen center normally; after a look-drag the anchor moves to
-        // wherever you let go, so releasing never lurches the plane
-        let steerAnchorX = window.innerWidth / 2;
-        let steerAnchorY = window.innerHeight / 2;
-
-        window.addEventListener('mousemove', (e) => {
-            if (looking) {
-                lookYaw -= (e.clientX - lastX) * 0.012;   // ~2.4x more responsive
-                lookPitch += (e.clientY - lastY) * 0.012;
-                lookPitch = THREE.MathUtils.clamp(lookPitch, -1.45, 1.45);
-                lastX = e.clientX;
-                lastY = e.clientY;
-                return; // steering input stays where it was
-            }
-            mouseX = THREE.MathUtils.clamp((e.clientX - steerAnchorX) / (window.innerWidth / 2), -1, 1);
-            mouseY = THREE.MathUtils.clamp((e.clientY - steerAnchorY) / (window.innerHeight / 2), -1, 1);
-        });
-
-        window.addEventListener('wheel', (e) => {
-            flight.throttle = THREE.MathUtils.clamp(flight.throttle - Math.sign(e.deltaY) * 0.05, 0, 1);
-        });
-
-        const hud = document.createElement('div');
-        hud.style.cssText = 'position:fixed;top:12px;left:14px;color:#fff;' +
-            'font:600 14px/1.7 Consolas,monospace;text-shadow:0 1px 3px rgba(0,0,0,0.75);' +
-            'pointer-events:none;white-space:pre;';
-        document.body.appendChild(hud);
-
-        const MAX_SPEED = 130;   // m/s (~470 km/h) at full throttle
-        const ROTATE_SPEED = 46; // speed needed to raise the nose on takeoff
-
-        function updateFlight(dt) {
-            if (!aircraft) return;
-            const onGround = flight.pos.y <= groundY + 0.05;
-
-            // throttle -> speed (engine spool-up and drag)
-            const targetSpeed = flight.throttle * MAX_SPEED;
-            flight.speed += (targetSpeed - flight.speed) * Math.min(1, dt * 0.35);
-            if (onGround && flight.throttle < 0.02) {
-                flight.speed *= Math.max(0, 1 - dt * 0.5); // rolling friction
-            }
-
-            // steering targets from mouse position
-            let targetRoll = -mouseX * 0.85;  // bank into the turn
-            let targetPitch = -mouseY * 0.6;  // mouse above center = nose up
-            if (onGround) {
-                targetRoll = 0;
-                if (flight.speed < ROTATE_SPEED) targetPitch = 0; // too slow to rotate
-                // nose-wheel steering while rolling
-                flight.yaw += -mouseX * dt * 0.9 * Math.min(flight.speed / 30, 1);
-            } else {
-                // coordinated turn: banked wings carve the heading
-                flight.yaw += Math.sin(flight.roll) * dt * 1.2 * Math.min(flight.speed / 60, 1);
-            }
-
-            // smooth control response
-            const ease = Math.min(1, dt * 3.2);
-            flight.roll += (targetRoll - flight.roll) * ease;
-            flight.pitch += (targetPitch - flight.pitch) * ease;
-            flight.pitch = THREE.MathUtils.clamp(flight.pitch, -0.6, 0.6);
-            if (onGround) {
-                flight.roll *= Math.max(0, 1 - dt * 4);
-                flight.pitch = Math.max(0, Math.min(flight.pitch, 0.35));
-            }
-
-            // orientation (yaw -> pitch -> roll) and motion along the nose
-            aircraft.rotation.set(flight.pitch, flight.yaw, flight.roll, 'YXZ');
-            const forward = new THREE.Vector3(0, 0, -1).applyEuler(aircraft.rotation);
-            flight.pos.addScaledVector(forward, flight.speed * dt);
-
-            // gravity vs lift: flying too slow makes the plane sag
-            if (!onGround) {
-                flight.pos.y -= Math.max(0, 1 - flight.speed / 55) * 14 * dt;
-            }
-
-            // never dip below the grass
-            if (flight.pos.y < groundY) flight.pos.y = groundY;
-            aircraft.position.copy(flight.pos);
-
-            // chase camera: behind and above, easing toward the plane;
-            // the free-look angle stays wherever you left it (double-click resets)
-            const lookSpin = new THREE.Euler(lookPitch, lookYaw, 0, 'YXZ');
-            const camOffset = new THREE.Vector3(0, 10, 38)
-                .applyEuler(aircraft.rotation)
-                .applyEuler(lookSpin);
-            const desired = flight.pos.clone().add(camOffset);
-            camera.position.lerp(desired, Math.min(1, dt * 3));
-            camera.lookAt(flight.pos.x, flight.pos.y + 4, flight.pos.z);
-
-            // a touch of FOV widening with speed for a sense of velocity
-            const targetFov = 60 + flight.speed * 0.06;
-            camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 2);
-            camera.updateProjectionMatrix();
-
-            // HUD
-            const bars = '#'.repeat(Math.round(flight.throttle * 20)).padEnd(20, '-');
-            hud.textContent =
-                `Throttle  ${bars} ${(flight.throttle * 100).toFixed(0).padStart(3)}%\n` +
-                `Speed     ${(flight.speed * 3.6).toFixed(0).padStart(3)} km/h\n` +
-                `Altitude  ${Math.max(0, flight.pos.y - groundY).toFixed(0).padStart(4)} m\n` +
-                `Scroll: throttle   Mouse: steer   LMB-drag: look   Dbl-click: rear view`;
-        }
 
         // ---------- Handle window resize ----------
         window.addEventListener('resize', () => {
@@ -375,7 +248,8 @@
         function animate() {
             requestAnimationFrame(animate);
             const dt = Math.min(clock.getDelta(), 0.05);
-            updateFlight(dt);
+            if (aircraftMixer) aircraftMixer.update(dt); // the model's own clip
+            controls.update();
             renderer.render(scene, camera);
         }
         animate();
