@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Jet Simulator</title>
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            height: 100%;
+        }
+        canvas {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // ---------- Scene ----------
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87ceeb); // sky blue
+        scene.fog = new THREE.Fog(0x87ceeb, 500, 4000);
+
+        // ---------- Camera ----------
+        const camera = new THREE.PerspectiveCamera(
+            60,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            20000
+        );
+        camera.position.set(0, 30, 120);
+
+        // ---------- Renderer ----------
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping; // filmic tone mapping for PBR
+        renderer.toneMappingExposure = 1.0;
+        document.body.appendChild(renderer.domElement);
+
+        // ---------- Controls (drag to look around) ----------
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.maxPolarAngle = Math.PI / 2 - 0.02; // never go below the ground
+        controls.target.set(0, 0, 0);
+
+        // ---------- Lights ----------
+        const hemisphere = new THREE.HemisphereLight(0xffffff, 0x99aa77, 0.6);
+        scene.add(hemisphere);
+
+        const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+        sun.position.set(200, 400, 150);
+        sun.castShadow = true;
+        sun.shadow.mapSize.set(2048, 2048);
+        sun.shadow.camera.left = -60;
+        sun.shadow.camera.right = 60;
+        sun.shadow.camera.top = 60;
+        sun.shadow.camera.bottom = -60;
+        sun.shadow.camera.near = 200;
+        sun.shadow.camera.far = 900;
+        scene.add(sun);
+
+        // ---------- Environment map (drives PBR reflections) ----------
+        // A small procedurally-painted sky: blue above, hazy horizon,
+        // green bounce from the grass, plus a bright sun for crisp highlights.
+        const envCanvas = document.createElement('canvas');
+        envCanvas.width = 512;
+        envCanvas.height = 256;
+        const ctx = envCanvas.getContext('2d');
+        const skyGradient = ctx.createLinearGradient(0, 0, 0, 256);
+        skyGradient.addColorStop(0.0, '#3d7ab5');  // deep sky overhead
+        skyGradient.addColorStop(0.45, '#9fc6e2'); // hazy horizon
+        skyGradient.addColorStop(0.55, '#c9d9c2'); // horizon glow
+        skyGradient.addColorStop(1.0, '#57724d');  // grass bounce from below
+        ctx.fillStyle = skyGradient;
+        ctx.fillRect(0, 0, 512, 256);
+        const sunX = 512 * 0.72;
+        const sunY = 256 * 0.22;
+        const sunGlow = ctx.createRadialGradient(sunX, sunY, 0, sunX, sunY, 60);
+        sunGlow.addColorStop(0, 'rgba(255, 255, 255, 1)');
+        sunGlow.addColorStop(0.25, 'rgba(255, 250, 235, 0.9)');
+        sunGlow.addColorStop(1, 'rgba(255, 250, 235, 0)');
+        ctx.fillStyle = sunGlow;
+        ctx.fillRect(0, 0, 512, 256);
+
+        const envTexture = new THREE.CanvasTexture(envCanvas);
+        envTexture.mapping = THREE.EquirectangularReflectionMapping;
+        envTexture.colorSpace = THREE.SRGBColorSpace;
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        scene.environment = pmrem.fromEquirectangular(envTexture).texture;
+        envTexture.dispose();
+        pmrem.dispose();
+
+        // ---------- Ground: flat green grass (procedurally textured) ----------
+        function createGrassTexture() {
+            const size = 512;
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = size;
+            const g = canvas.getContext('2d');
+
+            g.fillStyle = '#3d8b40';
+            g.fillRect(0, 0, size, size);
+
+            // large soft patches of lighter / darker grass
+            for (let i = 0; i < 26; i++) {
+                const x = Math.random() * size;
+                const y = Math.random() * size;
+                const r = 40 + Math.random() * 120;
+                const light = Math.random() > 0.5;
+                const patch = g.createRadialGradient(x, y, 0, x, y, r);
+                patch.addColorStop(0, light ? 'rgba(120, 180, 90, 0.25)' : 'rgba(30, 70, 35, 0.25)');
+                patch.addColorStop(1, 'rgba(0, 0, 0, 0)');
+                g.fillStyle = patch;
+                g.fillRect(x - r, y - r, r * 2, r * 2);
+            }
+
+            // thousands of tiny grass blades
+            for (let i = 0; i < 9000; i++) {
+                const x = Math.random() * size;
+                const y = Math.random() * size;
+                const hue = 95 + Math.random() * 35;
+                const lightness = 25 + Math.random() * 35;
+                g.fillStyle = `hsla(${hue}, 50%, ${lightness}%, 0.35)`;
+                g.fillRect(x, y, 1 + Math.random() * 2, 1 + Math.random() * 3);
+            }
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+            texture.repeat.set(40, 40); // each tile covers 250 m of ground
+            texture.colorSpace = THREE.SRGBColorSpace;
+            texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+            return texture;
+        }
+
+        const groundSize = 10000; // 10 km x 10 km
+        const groundGeometry = new THREE.PlaneGeometry(groundSize, groundSize);
+        const grassMaterial = new THREE.MeshStandardMaterial({
+            map: createGrassTexture(),
+            roughness: 1.0,
+            metalness: 0.0
+        });
+        const ground = new THREE.Mesh(groundGeometry, grassMaterial);
+        ground.rotation.x = -Math.PI / 2; // lay the plane flat (XZ)
+        ground.receiveShadow = true;
+        scene.add(ground);
+
+        // ---------- Handle window resize ----------
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // ---------- Animation loop ----------
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+    </script>
+</body>
+</html>
