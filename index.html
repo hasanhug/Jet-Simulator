@@ -51,7 +51,7 @@
         const renderer = new THREE.WebGLRenderer({ antialias: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setPixelRatio(window.devicePixelRatio);
-        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.enabled = false; // all shadows disabled
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping; // filmic tone mapping for PBR
@@ -63,6 +63,7 @@
         controls.enableDamping = true;
         controls.maxPolarAngle = Math.PI / 2 - 0.02; // never go below the ground
         controls.target.set(0, 4, 0);
+        controls.enabled = false; // the chase camera takes over once flying
 
         // ---------- Lights ----------
         const hemisphere = new THREE.HemisphereLight(0xffffff, 0x99aa77, 0.6);
@@ -164,13 +165,387 @@
         ground.receiveShadow = true;
         scene.add(ground);
 
+        // Loop subdivision: adds faces to the existing geometry and smooths
+        // toward the limit surface. UVs are interpolated; boundary vertices
+        // (mesh outer edges) keep their positions so silhouettes and wing
+        // edges stay crisp. Normals are recomputed smooth.
+        function subdivideLoop(geometry, iterations) {
+            for (let it = 0; it < iterations; it++) {
+                const pos = geometry.attributes.position.array;
+                const uvArr = geometry.attributes.uv ? geometry.attributes.uv.array : null;
+                const idx = geometry.index.array;
+                const vCount = geometry.attributes.position.count;
+
+                const neighbors = new Array(vCount);
+                for (let i = 0; i < vCount; i++) neighbors[i] = new Set();
+                const edgeInfo = new Map(); // "a|b" -> { ops: [], faces: 0 }
+                const addEdge = (a, b, opp) => {
+                    const key = a < b ? a * vCount + b : b * vCount + a; // numeric key: fast Map
+                    let e = edgeInfo.get(key);
+                    if (!e) { e = { ops: [], faces: 0 }; edgeInfo.set(key, e); }
+                    e.faces++;
+                    e.ops.push(opp);
+                    neighbors[a].add(b);
+                    neighbors[b].add(a);
+                };
+                for (let f = 0; f < idx.length; f += 3) {
+                    addEdge(idx[f], idx[f + 1], idx[f + 2]);
+                    addEdge(idx[f + 1], idx[f + 2], idx[f]);
+                    addEdge(idx[f + 2], idx[f], idx[f + 1]);
+                }
+
+                // vertices sitting on boundary edges stay fixed
+                const onBoundary = new Uint8Array(vCount);
+                for (const [key, e] of edgeInfo) {
+                    if (e.faces === 1) {
+                        onBoundary[Math.floor(key / vCount)] = 1;
+                        onBoundary[key % vCount] = 1;
+                    }
+                }
+
+                const outPos = [];
+                const outUv = [];
+
+                // even (original) vertices
+                for (let v = 0; v < vCount; v++) {
+                    const list = [...neighbors[v]];
+                    const n = list.length;
+                    let px, py, pz, tu = 0, tv = 0;
+                    if (onBoundary[v] || n === 0) {
+                        px = pos[v * 3]; py = pos[v * 3 + 1]; pz = pos[v * 3 + 2];
+                        if (uvArr) { tu = uvArr[v * 2]; tv = uvArr[v * 2 + 1]; }
+                    } else {
+                        const beta = n === 3
+                            ? 3 / 16
+                            : (1 / n) * (5 / 8 - Math.pow(3 / 8 + 0.25 * Math.cos((2 * Math.PI) / n), 2));
+                        px = (1 - n * beta) * pos[v * 3];
+                        py = (1 - n * beta) * pos[v * 3 + 1];
+                        pz = (1 - n * beta) * pos[v * 3 + 2];
+                        if (uvArr) { tu = (1 - n * beta) * uvArr[v * 2]; tv = (1 - n * beta) * uvArr[v * 2 + 1]; }
+                        for (const u of list) {
+                            px += beta * pos[u * 3];
+                            py += beta * pos[u * 3 + 1];
+                            pz += beta * pos[u * 3 + 2];
+                            if (uvArr) { tu += beta * uvArr[u * 2]; tv += beta * uvArr[u * 2 + 1]; }
+                        }
+                    }
+                    outPos.push(px, py, pz);
+                    if (uvArr) outUv.push(tu, tv);
+                }
+
+                // odd (edge) vertices
+                const edgeIndex = new Map();
+                for (const [key, e] of edgeInfo) {
+                    const a = Math.floor(key / vCount), b = key % vCount;
+                    let px, py, pz, tu = 0, tv = 0;
+                    if (e.faces === 2) {
+                        const c = e.ops[0], d = e.ops[1];
+                        px = 0.375 * (pos[a * 3] + pos[b * 3]) + 0.125 * (pos[c * 3] + pos[d * 3]);
+                        py = 0.375 * (pos[a * 3 + 1] + pos[b * 3 + 1]) + 0.125 * (pos[c * 3 + 1] + pos[d * 3 + 1]);
+                        pz = 0.375 * (pos[a * 3 + 2] + pos[b * 3 + 2]) + 0.125 * (pos[c * 3 + 2] + pos[d * 3 + 2]);
+                        if (uvArr) {
+                            tu = 0.375 * (uvArr[a * 2] + uvArr[b * 2]) + 0.125 * (uvArr[c * 2] + uvArr[d * 2]);
+                            tv = 0.375 * (uvArr[a * 2 + 1] + uvArr[b * 2 + 1]) + 0.125 * (uvArr[c * 2 + 1] + uvArr[d * 2 + 1]);
+                        }
+                    } else { // boundary / non-manifold: plain midpoint
+                        px = 0.5 * (pos[a * 3] + pos[b * 3]);
+                        py = 0.5 * (pos[a * 3 + 1] + pos[b * 3 + 1]);
+                        pz = 0.5 * (pos[a * 3 + 2] + pos[b * 3 + 2]);
+                        if (uvArr) {
+                            tu = 0.5 * (uvArr[a * 2] + uvArr[b * 2]);
+                            tv = 0.5 * (uvArr[a * 2 + 1] + uvArr[b * 2 + 1]);
+                        }
+                    }
+                    edgeIndex.set(key, outPos.length / 3);
+                    outPos.push(px, py, pz);
+                    if (uvArr) outUv.push(tu, tv);
+                }
+
+                // each old triangle -> four new ones
+                const outIdx = [];
+                const eIdx = (a, b) => edgeIndex.get(a < b ? a * vCount + b : b * vCount + a);
+                for (let f = 0; f < idx.length; f += 3) {
+                    const a = idx[f], b = idx[f + 1], c = idx[f + 2];
+                    const ab = eIdx(a, b), bc = eIdx(b, c), ca = eIdx(c, a);
+                    outIdx.push(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca);
+                }
+
+                const geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+                if (uvArr) geo.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+                geo.setIndex(outIdx);
+                geo.computeVertexNormals();
+                geometry.dispose();
+                geometry = geo;
+            }
+            return geometry;
+        }
+
+        // Slide the cockpit window band slightly down the nose. Only the
+        // window vertices of the existing fuselage_navy mesh move (region
+        // measured from the model: y > 13.2 on the nose, upper band), with a
+        // smooth falloff into the unmoved cheatline. Each vertex is pushed
+        // toward the belly and re-projected to its original distance from
+        // the fuselage section centre, so the band slides ALONG the hull
+        // skin instead of sinking into it. No other parts are touched.
+        function lowerCockpitWindows(model) {
+            let navy = null;
+            model.traverse((o) => { if (!navy && o.name === 'fuselage_navy') navy = o; });
+            if (!navy) return;
+            const geo = navy.geometry;
+            const pos = geo.attributes.position;
+            const smooth01 = (t) => {
+                t = Math.min(1, Math.max(0, t));
+                return t * t * (3 - 2 * t);
+            };
+            const DROP = 0.3;   // metres down the hull
+            const CX = 2.25;    // fuselage section centre (measured)
+            const CZ = 0;
+            for (let i = 0; i < pos.count; i++) {
+                const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+                if (y < 13.2 || x < 0.9) continue;            // cockpit window region only
+                const w = smooth01((y - 13.2) / 2.3);          // fade to zero below the band
+                let nx = x - DROP * w;                          // toward the belly
+                const rx = nx - CX, rz = z - CZ;
+                const r0 = Math.hypot(x - CX, z - CZ);
+                const r1 = Math.hypot(rx, rz) || 1e-6;
+                nx = CX + rx * (r0 / r1);                       // restore radius: stay on the skin
+                const nz = CZ + rz * (r0 / r1);
+                pos.setXYZ(i, nx, y, nz);
+            }
+            geo.computeVertexNormals();
+        }
+
+        // ---------- PBR enhancement + greebles for the existing aircraft ----------
+        // Neutral detail maps (white base) multiply each mesh's own livery
+        // colour instead of replacing it: panel lines, rivets, mottling and
+        // weathering as albedo/roughness/normal sets shared by all meshes.
+        function makeDetailTextures() {
+            const S = 512;
+            const mk = () => {
+                const c = document.createElement('canvas');
+                c.width = c.height = S;
+                return c;
+            };
+            const albedo = mk(), rough = mk(), height = mk();
+            const a = albedo.getContext('2d');
+            const r = rough.getContext('2d');
+            const hgt = height.getContext('2d');
+
+            a.fillStyle = '#ffffff'; a.fillRect(0, 0, S, S);
+            r.fillStyle = 'rgb(115,115,115)'; r.fillRect(0, 0, S, S);
+            hgt.fillStyle = '#808080'; hgt.fillRect(0, 0, S, S);
+
+            // panel grid, aligned across all three maps
+            const vLines = [], hLines = [], rivets = [];
+            for (let x = 64; x < S; x += 64) vLines.push(x);
+            for (let y = 96; y < S; y += 96) hLines.push(y);
+            for (const x of vLines) for (let y = 26; y < S; y += 26) rivets.push([x, y]);
+            const seamStyles = [[a, 'rgba(30,40,50,0.10)'], [r, 'rgba(255,255,255,0.10)'], [hgt, 'rgba(0,0,0,0.35)']];
+            for (const [c, style] of seamStyles) {
+                c.strokeStyle = style;
+                c.lineWidth = 2;
+                c.beginPath();
+                for (const x of vLines) { c.moveTo(x, 0); c.lineTo(x, S); }
+                for (const y of hLines) { c.moveTo(0, y); c.lineTo(S, y); }
+                c.stroke();
+            }
+            for (const [x, y] of rivets) {
+                a.fillStyle = 'rgba(20,28,36,0.12)';
+                a.beginPath(); a.arc(x, y, 1.8, 0, Math.PI * 2); a.fill();
+                r.fillStyle = 'rgba(255,255,255,0.12)';
+                r.beginPath(); r.arc(x, y, 1.8, 0, Math.PI * 2); r.fill();
+                hgt.fillStyle = 'rgba(255,255,255,0.4)';
+                hgt.beginPath(); hgt.arc(x, y, 2, 0, Math.PI * 2); hgt.fill();
+            }
+
+            // paint mottling
+            for (let i = 0; i < 200; i++) {
+                const x = Math.random() * S, y = Math.random() * S, rad = 10 + Math.random() * 34;
+                const g = a.createRadialGradient(x, y, 0, x, y, rad);
+                g.addColorStop(0, Math.random() > 0.5 ? 'rgba(255,255,255,0.05)' : 'rgba(60,70,80,0.05)');
+                g.addColorStop(1, 'rgba(0,0,0,0)');
+                a.fillStyle = g;
+                a.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+            }
+
+            // weathering streaks
+            for (let i = 0; i < 12; i++) {
+                const x = Math.random() * S, w = 8 + Math.random() * 20, len = 80 + Math.random() * 160;
+                const ga = a.createLinearGradient(0, 0, 0, len);
+                ga.addColorStop(0, 'rgba(60,70,80,0.06)');
+                ga.addColorStop(1, 'rgba(60,70,80,0)');
+                a.fillStyle = ga;
+                a.fillRect(x - w / 2, 0, w, len);
+                const gr = r.createLinearGradient(0, 0, 0, len);
+                gr.addColorStop(0, 'rgba(255,255,255,0.22)');
+                gr.addColorStop(1, 'rgba(255,255,255,0)');
+                r.fillStyle = gr;
+                r.fillRect(x - w / 2, 0, w, len);
+            }
+
+            // roughness speckle
+            for (let i = 0; i < 1500; i++) {
+                const v = Math.random() > 0.5 ? 255 : 0;
+                r.fillStyle = `rgba(${v},${v},${v},0.05)`;
+                r.fillRect(Math.random() * S, Math.random() * S, 1, 1);
+            }
+
+            // height -> normal map
+            const hd = hgt.getImageData(0, 0, S, S).data;
+            const normal = mk();
+            const n = normal.getContext('2d');
+            const nd = n.createImageData(S, S);
+            const hAt = (x, y) => hd[((y + S) % S) * S * 4 + ((x + S) % S) * 4] / 255;
+            for (let y = 0; y < S; y++) {
+                for (let x = 0; x < S; x++) {
+                    const dx = (hAt(x + 1, y) - hAt(x - 1, y)) * 2.2;
+                    const dy = (hAt(x, y + 1) - hAt(x, y - 1)) * 2.2;
+                    const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+                    const i = (y * S + x) * 4;
+                    nd.data[i] = (-dx * inv * 0.5 + 0.5) * 255;
+                    nd.data[i + 1] = (-dy * inv * 0.5 + 0.5) * 255;
+                    nd.data[i + 2] = (inv * 0.5 + 0.5) * 255;
+                    nd.data[i + 3] = 255;
+                }
+            }
+            n.putImageData(nd, 0, 0);
+
+            const toTex = (canvas, srgb) => {
+                const t = new THREE.CanvasTexture(canvas);
+                t.wrapS = t.wrapT = THREE.RepeatWrapping;
+                t.repeat.set(8, 8);
+                t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+                if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+                return t;
+            };
+            return {
+                map: toTex(albedo, true),
+                roughnessMap: toTex(rough, false),
+                normalMap: toTex(normal, false)
+            };
+        }
+
+        // Upgrade every existing mesh's material in place (cloned, then maps
+        // and PBR values tuned by role). Livery colours are preserved.
+        function enhanceAircraftMaterials(model, tex) {
+            model.traverse((o) => {
+                if (!o.isMesh || !o.material || Array.isArray(o.material)) return;
+                // meshes without UVs (the wing skins) get planar UVs so the
+                // detail maps shade them instead of sampling one dark texel
+                if (!o.geometry.attributes.uv) {
+                    o.geometry.computeBoundingBox();
+                    const bb = o.geometry.boundingBox;
+                    const p = o.geometry.attributes.position;
+                    const uv2 = new Float32Array(p.count * 2);
+                    const sx = Math.max(0.001, bb.max.x - bb.min.x);
+                    const sz = Math.max(0.001, bb.max.z - bb.min.z);
+                    for (let i = 0; i < p.count; i++) {
+                        uv2[i * 2] = ((p.getX(i) - bb.min.x) / sx) * 8;
+                        uv2[i * 2 + 1] = ((p.getZ(i) - bb.min.z) / sz) * 8;
+                    }
+                    o.geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv2, 2));
+                }
+                const m = o.material.clone();
+                const n = (o.name || '').toLowerCase();
+                const mechanical = n.startsWith('gear') || n.includes('fan') || n.includes('soot');
+                m.map = tex.map;
+                m.normalMap = tex.normalMap;
+                m.normalScale = new THREE.Vector2(0.6, 0.6);
+                m.roughnessMap = tex.roughnessMap;
+                m.roughness = 1.0;                 // value comes from the map
+                m.metalness = mechanical ? 0.55 : 0.2;
+                m.envMapIntensity = 1.1;            // catch the painted sky
+                o.material = m;
+            });
+        }
+
+        // A few greebles anchored to the real skin by raycast: antennas,
+        // pitot probes, flap-track fairings. Attached to the airframe so
+        // they follow the aircraft; none sit on moving control surfaces.
+        function addGreebles(aircraft, tex) {
+            const mats = {
+                dark: new THREE.MeshStandardMaterial({ color: 0x3c4046, metalness: 0.9, roughness: 0.35 }),
+                painted: new THREE.MeshStandardMaterial({
+                    color: 0xdfe3e8, metalness: 0.2, roughness: 0.5,
+                    map: tex.map, normalMap: tex.normalMap, roughnessMap: tex.roughnessMap
+                })
+            };
+            aircraft.updateMatrixWorld(true);
+            const meshes = [];
+            aircraft.traverse((o) => { if (o.isMesh) meshes.push(o); });
+            const ray = new THREE.Raycaster();
+            const overall = new THREE.Box3().setFromObject(aircraft);
+
+            const attach = (obj, point, normal) => {
+                obj.position.copy(aircraft.worldToLocal(point.clone()));
+                if (normal) obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal.clone().normalize());
+                obj.castShadow = true;
+                aircraft.add(obj);
+            };
+            const cast = (origin, dir) => {
+                ray.set(origin, dir);
+                return ray.intersectObjects(meshes, false)[0] || null;
+            };
+
+            // blade antennas along the spine
+            const zMin = overall.min.z, zMax = overall.max.z;
+            for (const f of [0.3, 0.55, 0.75]) {
+                const hit = cast(new THREE.Vector3(0, 200, zMin + (zMax - zMin) * f), new THREE.Vector3(0, -1, 0));
+                if (!hit || !hit.face) continue;
+                const geo = new THREE.BoxGeometry(0.06, 0.35, 0.22);
+                geo.translate(0, 0.175, 0); // base at the origin
+                attach(new THREE.Mesh(geo, mats.dark), hit.point,
+                    hit.face.normal.clone().transformDirection(hit.object.matrixWorld));
+            }
+
+            // pitot probes beside the nose
+            for (const side of [-1, 1]) {
+                const hit = cast(new THREE.Vector3(side * 50, 2.4, zMin + 1.2), new THREE.Vector3(-side, 0, 0));
+                if (!hit) continue;
+                const geo = new THREE.CylinderGeometry(0.02, 0.03, 1.0, 8);
+                geo.rotateX(Math.PI / 2);
+                geo.translate(0, 0, -0.4); // reach forward from the skin
+                attach(new THREE.Mesh(geo, mats.dark), hit.point, null);
+            }
+
+            // flap-track fairings under the wings
+            for (const side of [-1, 1]) {
+                for (const x of [3.5, 6.0, 8.5]) {
+                    let hit = null;
+                    for (const z of [1.8, 0, 3.5]) {
+                        hit = cast(new THREE.Vector3(side * x, -10, z), new THREE.Vector3(0, 1, 0));
+                        if (hit && hit.point.y > 1.4) break; // wing underside, not the fuselage side
+                        hit = null;
+                    }
+                    if (!hit) continue;
+                    const pod = new THREE.Mesh(new THREE.SphereGeometry(0.3, 12, 10), mats.painted);
+                    pod.scale.set(0.55, 0.55, 1.9); // teardrop
+                    attach(pod, hit.point.clone().add(new THREE.Vector3(0, -0.22, 0)), null);
+                }
+            }
+        }
+
         // ---------- Aircraft: the rigged passenger jet from this folder ----------
         const MODEL_SRC = window.EMBEDDED_MODEL || 'model.glb';
         let aircraftMixer = null; // drives the model's own animation clip
 
+        // surface load failures on the page itself (file:// users have no console)
+        function showLoadError(err) {
+            const msg = typeof err === 'string' ? err : (err && err.message) || String(err);
+            const where = err && err.stack ? (err.stack.split('\n')[1] || '').trim() : '';
+            const el = document.createElement('div');
+            el.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);' +
+                'background:#b00020;color:#fff;padding:10px 16px;border-radius:6px;' +
+                'font:600 13px/1.6 Consolas,monospace;max-width:90vw;white-space:pre;z-index:999;';
+            el.textContent = 'Aircraft failed to load: ' + msg + (where ? '\n  at ' + where : '');
+            document.body.appendChild(el);
+        }
+
         new GLTFLoader().load(
             MODEL_SRC,
             (gltf) => {
+              try {
                 const model = gltf.scene;
 
                 // The exporter baked the assembled pose — plus working ailerons,
@@ -179,39 +554,59 @@
                 // then keep it playing to demo what can move.
                 const mixer = new THREE.AnimationMixer(model);
                 mixer.clipAction(gltf.animations[0]).play();
-                mixer.update(0);
+                mixer.update(0); // apply the assembled pose
+
+                // freeze the demo, but keep the fans spinning (throttle-scaled)
+                mixer.stopAllAction();
+                const fanTracks = gltf.animations[0].tracks.filter((t) => /fan_(left|right)\./.test(t.name));
+                fanAction = mixer.clipAction(new THREE.AnimationClip('fans', gltf.animations[0].duration, fanTracks));
+                fanAction.play();
                 aircraftMixer = mixer;
+
+                // neutral poses + hinge axes, extracted from the model's own tracks
+                captureSurfaces(model, gltf.animations[0]);
 
                 const aircraftGroup = new THREE.Group();
                 aircraftGroup.add(model);
 
-                // Orient by measurement, not assumption: the longest overall
-                // axis is the fuselage, the fin marks "up", and the nose is
-                // the end away from the fin.
+                // Orient by measurement: the longest overall axis is the
+                // fuselage; among the REMAINING axes, the fin's centre is
+                // offset from the fuselage centre toward "up" (the fin is
+                // authored lying along the fuselage, so its longest axis
+                // cannot be trusted as "up" — its offset can).
                 const axes = ['x', 'y', 'z'];
                 const overall = new THREE.Box3().setFromObject(aircraftGroup);
                 const size = overall.getSize(new THREE.Vector3());
+                const center = overall.getCenter(new THREE.Vector3());
                 const lengthAxis = axes.reduce((a, b) => (size[a] >= size[b] ? a : b));
 
                 let finNode = null;
                 model.traverse((o) => { if (!finNode && o.name === 'fin') finNode = o; });
                 const finBox = new THREE.Box3().setFromObject(finNode);
-                const finSize = finBox.getSize(new THREE.Vector3());
-                const upAxis = axes.reduce((a, b) => (finSize[a] >= finSize[b] ? a : b));
-                const spanAxis = axes.find((a) => a !== lengthAxis && a !== upAxis);
-
                 const finCenter = finBox.getCenter(new THREE.Vector3());
-                const center = overall.getCenter(new THREE.Vector3());
-                const noseSign = Math.sign(finCenter[lengthAxis] - center[lengthAxis]) || 1; // tail sits toward the fin
+
+                let upAxis = null, bestOffset = -1;
+                for (const a of axes) {
+                    if (a === lengthAxis) continue;
+                    const offset = Math.abs(finCenter[a] - center[a]);
+                    if (offset > bestOffset) { bestOffset = offset; upAxis = a; }
+                }
+                const spanAxis = axes.find((a) => a !== lengthAxis && a !== upAxis);
+                const noseSign = Math.sign(finCenter[lengthAxis] - center[lengthAxis]) || 1; // tail toward the fin
                 const upSign = Math.sign(finCenter[upAxis] - center[upAxis]) || 1;
 
-                // map: fuselage(nose) -> -Z, fin direction -> +Y, span -> X
-                const img = { x: null, y: null, z: null };
-                const dir = new THREE.Vector3();
-                dir[lengthAxis] = noseSign; img[lengthAxis] = dir.clone(); // +axis -> +Z*sign
-                dir.set(0, 0, 0); dir[upAxis] = upSign; img[upAxis] = dir.clone(); // +axis -> +Y*sign
-                img[spanAxis] = new THREE.Vector3().crossVectors(img[lengthAxis], img[upAxis]);
-                model.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(img.x, img.y, img.z));
+                // proper frame rotation R = W * E^T (no mirrored/NaN bases):
+                // model length axis -> noseSign*Z, up axis -> upSign*Y
+                const eL = new THREE.Vector3(); eL[lengthAxis] = 1;
+                const eU = new THREE.Vector3(); eU[upAxis] = 1;
+                const eS = new THREE.Vector3().crossVectors(eL, eU);
+                const wL = new THREE.Vector3(0, 0, noseSign);
+                const wU = new THREE.Vector3(0, upSign, 0);
+                const wS = new THREE.Vector3().crossVectors(wL, wU);
+                const E = new THREE.Matrix4().makeBasis(eS, eU, eL);
+                const W = new THREE.Matrix4().makeBasis(wS, wU, wL);
+                model.quaternion.setFromRotationMatrix(W.multiply(E.transpose()));
+                if (!Number.isFinite(model.quaternion.x)) model.quaternion.identity();
                 console.log('oriented:', { lengthAxis, upAxis, spanAxis, noseSign, upSign });
 
                 // normalize size, center over the origin, sit on the grass
@@ -224,17 +619,599 @@
 
                 model.traverse((obj) => {
                     if (obj.isMesh) {
+                        // triangle-soup meshes (no index buffer) get a sequential
+                        // index first so they can be subdivided like the rest
+                        if (!obj.geometry.index) {
+                            const n = obj.geometry.attributes.position.count;
+                            obj.geometry.setIndex(Array.from({ length: n }, (_, i) => i));
+                        }
+                        // denser, smoother mesh: subdivide the existing geometry
+                        // 3 iterations on large parts = 64x the faces, 2 on small = 16x
+                        const big = obj.geometry.attributes.position.count > 300;
+                        obj.geometry = subdivideLoop(obj.geometry, big ? 3 : 2);
                         if (!obj.geometry.attributes.normal) obj.geometry.computeVertexNormals();
                         obj.castShadow = true;
                         obj.receiveShadow = true;
                     }
                 });
 
+                // cockpit windows: slightly lower on the nose (existing verts only)
+                lowerCockpitWindows(model);
+
                 scene.add(aircraftGroup);
+
+                // PBR pass + greebles on the existing aircraft (nothing replaced)
+                const detailTex = makeDetailTextures();
+                enhanceAircraftMaterials(model, detailTex);
+                addGreebles(aircraftGroup, detailTex);
+
+                // airbrake spoilers cut from the existing wing skin
+                buildSpoilers(aircraftGroup, detailTex);
+
+                // trailing-edge Fowler flaps
+                buildFlaps(aircraftGroup, detailTex);
+
+                // hand the aircraft over to the flight model
+                aircraft = aircraftGroup;
+                flight.pos.copy(aircraftGroup.position);
+                groundY = aircraftGroup.position.y;
+                flight.yaw = 0;
+
+              } catch (e) {
+                    console.error(e);
+                    showLoadError(e);
+                }
             },
             undefined,
-            (err) => console.error('Failed to load the model:', err)
+            (err) => {
+                console.error('Failed to load the model:', err);
+                showLoadError(err);
+            }
         );
+
+        // ---------- Airbrake: surface-mounted spoiler panels ----------
+        // The wing is not cut. Compact solid panels are placed on top of the
+        // skin, positioned and oriented purely from raycast surface probes
+        // (no pose math), hinged at their forward edges. B deploys them;
+        // drag and a mild lift dump follow the deployment amount.
+        const spoilerPanels = [];
+        let airbrakeOn = false;
+        let brakeT = 0;
+
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'b' || e.key === 'B') airbrakeOn = !airbrakeOn;
+        });
+
+        function buildSpoilers(aircraft, tex) {
+            aircraft.updateMatrixWorld(true);
+            const ray = new THREE.Raycaster();
+            const down = new THREE.Vector3(0, -1, 0);
+            const meshes = [];
+            aircraft.traverse((o) => { if (o.isMesh) meshes.push(o); });
+            const topAt = (x, z) => {
+                ray.set(new THREE.Vector3(x, 200, z), down);
+                const h = ray.intersectObjects(meshes, false)[0];
+                return h ? h.point.y : null;
+            };
+
+            const box = new THREE.Box3().setFromObject(aircraft);
+            const inv = aircraft.matrixWorld.clone().invert();
+
+            // measure the wing empirically: chord extent at an outboard probe
+            // line, then the tip distance marching outward along mid-chord
+            const probeX = Math.max(4, box.max.x * 0.55);
+            let zLE = null, zTE = null;
+            for (let z = box.min.z; z <= box.max.z; z += 0.4) {
+                if (topAt(probeX, z) !== null) {
+                    if (zLE === null) zLE = z;
+                    zTE = z;
+                }
+            }
+            if (zLE === null) {
+                showLoadError('Airbrake: wing not found by surface probes');
+                return;
+            }
+            const chordW = zTE - zLE;
+            const depth = THREE.MathUtils.clamp(chordW * 0.16, 1.1, 1.6);
+            // centred just forward of mid-chord, clamped so the aft edge
+            // never overhangs the trailing edge
+            const zMid = Math.min((zLE + zTE) / 2 - chordW * 0.04, zTE - depth / 2 - 0.3);
+            let xTip = probeX;
+            for (let x = probeX; x <= box.max.x + 1; x += 0.4) {
+                if (topAt(x, zMid) !== null) xTip = x;
+                else break;
+            }
+
+            const panelMat = new THREE.MeshStandardMaterial({
+                color: 0xdfe3e8, metalness: 0.2, roughness: 1.0,
+                map: tex.map, normalMap: tex.normalMap, normalScale: new THREE.Vector2(0.6, 0.6),
+                roughnessMap: tex.roughnessMap,
+                side: THREE.DoubleSide // the panel's underside is visible when deployed
+            });
+            const steel = new THREE.MeshStandardMaterial({ color: 0x3c4046, metalness: 0.9, roughness: 0.35 });
+            const chrome = new THREE.MeshStandardMaterial({ color: 0xe8eaee, metalness: 1.0, roughness: 0.12 });
+
+            // four compact panels, two per wing
+            const defs = [];
+            for (const side of [-1, 1]) {
+                for (const [f0, f1] of [[0.54, 0.64], [0.70, 0.80]]) {
+                    defs.push({ xc: side * xTip * (f0 + f1) / 2, width: xTip * (f1 - f0) });
+                }
+            }
+
+            for (const d of defs) {
+                // sample the skin at the panel's edge midpoints
+                const yL = topAt(d.xc - d.width * 0.45, zMid);
+                const yR = topAt(d.xc + d.width * 0.45, zMid);
+                const yF = topAt(d.xc, zMid - depth * 0.45);
+                const yB = topAt(d.xc, zMid + depth * 0.45);
+                if (yL === null || yR === null || yF === null || yB === null) continue;
+                const pL = new THREE.Vector3(d.xc - d.width * 0.45, yL, zMid);
+                const pR = new THREE.Vector3(d.xc + d.width * 0.45, yR, zMid);
+                const pF = new THREE.Vector3(d.xc, yF, zMid - depth * 0.45);
+                const pB = new THREE.Vector3(d.xc, yB, zMid + depth * 0.45);
+
+                // surface frame fitted to the samples (handles dihedral/sweep)
+                const spanVec = new THREE.Vector3().subVectors(pR, pL).normalize();
+                const upDir = new THREE.Vector3()
+                    .crossVectors(new THREE.Vector3().subVectors(pB, pF), spanVec).normalize();
+                if (upDir.y < 0) upDir.negate();
+                const spanDir = spanVec.clone().addScaledVector(upDir, -upDir.dot(spanVec)).normalize();
+                const chordDir = new THREE.Vector3().crossVectors(spanDir, upDir).normalize(); // aft
+
+                // anchor: mean skin point, sunk slightly so the panel seats
+                const anchor = pL.clone().add(pR).add(pF).add(pB).multiplyScalar(0.25)
+                    .addScaledVector(upDir, -0.04);
+
+                const hinge = new THREE.Group();
+                hinge.position.copy(anchor.applyMatrix4(inv));
+                hinge.quaternion.setFromRotationMatrix(
+                    new THREE.Matrix4().makeBasis(spanDir, upDir, chordDir));
+
+                const panelGeo = new THREE.BoxGeometry(d.width, 0.12, depth);
+                panelGeo.translate(0, 0.04, depth / 2);
+                hinge.add(new THREE.Mesh(panelGeo, panelMat));
+
+                // greebles: hinge brackets, hydraulic actuator, rivet rows
+                for (const sx of [-1, 1]) {
+                    const br = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.08, 0.18), steel);
+                    br.position.set(sx * (d.width / 2 - 0.15), 0.02, 0.1);
+                    hinge.add(br);
+                }
+                const act = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, depth * 0.5, 10), chrome);
+                act.rotation.x = Math.PI / 2 - 0.55;
+                act.position.set(0, 0.06, depth * 0.45);
+                hinge.add(act);
+                const rivets = new THREE.InstancedMesh(new THREE.SphereGeometry(0.03, 6, 5), steel, 24);
+                const m4 = new THREE.Matrix4();
+                let ri = 0;
+                for (const ex of [-d.width / 2 + 0.1, d.width / 2 - 0.1]) {
+                    for (let z = 0.15; z < depth - 0.1 && ri < 24; z += (depth - 0.3) / 10) {
+                        m4.makeTranslation(ex, 0.11, z);
+                        rivets.setMatrixAt(ri++, m4);
+                    }
+                }
+                rivets.count = ri;
+                hinge.add(rivets);
+
+                aircraft.add(hinge);
+                spoilerPanels.push(hinge);
+            }
+
+            console.log('airbrake panels built:', spoilerPanels.length,
+                'measured wing:', { probeX, zLE, zTE, xTip });
+            if (spoilerPanels.length === 0) {
+                showLoadError('Airbrake: could not fit spoiler panels on the wing');
+            }
+        }
+
+        // ---------- Flaps: staged Fowler panels on the trailing edge ----------
+        // Solid panels (same proven raycast fitting as the spoilers) placed
+        // just ahead of the trailing edge, inboard of the ailerons. They
+        // deploy with Fowler motion: slide aft while rotating down.
+        function buildFlaps(aircraft, tex) {
+            aircraft.updateMatrixWorld(true);
+            const ray = new THREE.Raycaster();
+            const down = new THREE.Vector3(0, -1, 0);
+            const meshes = [];
+            aircraft.traverse((o) => { if (o.isMesh) meshes.push(o); });
+            const topAt = (x, z) => {
+                ray.set(new THREE.Vector3(x, 200, z), down);
+                const h = ray.intersectObjects(meshes, false)[0];
+                return h ? h.point.y : null;
+            };
+            const box = new THREE.Box3().setFromObject(aircraft);
+            const inv = aircraft.matrixWorld.clone().invert();
+
+            // find the wing's trailing edge at an inboard probe station
+            const probeX = Math.max(3, box.max.x * 0.3);
+            let te = null;
+            for (let z = box.min.z; z <= box.max.z; z += 0.4) {
+                if (topAt(probeX, z) !== null) te = z;
+            }
+            if (te === null) return;
+
+            const panelMat = new THREE.MeshStandardMaterial({
+                color: 0xdfe3e8, metalness: 0.2, roughness: 1.0,
+                map: tex.map, normalMap: tex.normalMap, normalScale: new THREE.Vector2(0.6, 0.6),
+                roughnessMap: tex.roughnessMap, side: THREE.DoubleSide
+            });
+
+            // two panels per wing, inboard of the ailerons
+            const chord = 1.4;
+            const defs = [];
+            for (const side of [-1, 1]) {
+                for (const [f0, f1] of [[0.26, 0.37], [0.40, 0.50]]) {
+                    defs.push({ xc: side * box.max.x * (f0 + f1) / 2, width: box.max.x * (f1 - f0) });
+                }
+            }
+            for (const d of defs) {
+                const zf = te - chord - 0.25; // forward edge of the panel
+                const y = topAt(d.xc, zf + chord * 0.5);
+                if (y === null) continue;
+                const anchor = new THREE.Vector3(d.xc, y, zf).applyMatrix4(inv);
+
+                // oriented like the spoilers: X span, Y up, Z aft
+                const group = new THREE.Group();
+                group.position.copy(anchor);
+                group.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+                    new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)));
+                const geo = new THREE.BoxGeometry(d.width, 0.1, chord);
+                geo.translate(0, 0.06, chord / 2);
+                group.add(new THREE.Mesh(geo, panelMat));
+                aircraft.add(group);
+                flapPanels.push({ group, base: anchor.clone(), ext: 0.75 });
+            }
+            console.log('flap panels built:', flapPanels.length);
+        }
+
+        // ---------- Control surfaces + flight model ----------
+        // The model's own aileron/elevator/rudder nodes are driven by the
+        // flight state: neutral pose and hinge axis are read from the
+        // animation tracks so deflections rotate about the real hinge line.
+        let fanAction = null;
+        let aircraft = null;
+        let groundY = 0;
+        const surfaces = {};
+
+        function captureSurfaces(model, clip) {
+            const names = ['aileron_left', 'aileron_right', 'elevator_left', 'elevator_right', 'rudder'];
+            const nodes = {};
+            model.traverse((o) => { if (names.includes(o.name)) nodes[o.name] = o; });
+            for (const track of clip.tracks) {
+                const m = track.name.match(/^(.+)\.quaternion$/);
+                if (!m || !names.includes(m[1])) continue;
+                const node = nodes[m[1]];
+                if (!node || track.values.length < 8) continue;
+                // The exporter wrote a corrupt first key on some tracks (non-
+                // unit quaternions), so scan consecutive VALID keys and take
+                // the swing axis from the largest clean rotation between them.
+                const nKeys = track.values.length / 4;
+                const qAt = (i) => new THREE.Quaternion(
+                    track.values[i * 4], track.values[i * 4 + 1],
+                    track.values[i * 4 + 2], track.values[i * 4 + 3]);
+                let axis = null, bestAngle = 0;
+                for (let i = 0; i < nKeys - 1; i++) {
+                    const qa = qAt(i), qb = qAt(i + 1);
+                    if (Math.abs(qa.lengthSq() - 1) > 0.01) continue; // corrupt key
+                    if (Math.abs(qb.lengthSq() - 1) > 0.01) continue;
+                    const rel = qa.clone().invert().multiply(qb); // qa^-1 * qb
+                    const angle = 2 * Math.acos(Math.min(1, Math.abs(rel.w)));
+                    if (angle > bestAngle) {
+                        bestAngle = angle;
+                        const s = Math.sqrt(Math.max(1e-12, 1 - rel.w * rel.w));
+                        axis = new THREE.Vector3(rel.x / s, rel.y / s, rel.z / s).normalize();
+                    }
+                }
+                if (!axis) axis = new THREE.Vector3(1, 0, 0);
+                // resting pose: same rule — if the first key is corrupt (it
+                // left the rudder parked sideways), use the first VALID key
+                let base = null;
+                for (let i = 0; i < nKeys; i++) {
+                    const q = qAt(i);
+                    if (Math.abs(q.lengthSq() - 1) > 0.01) continue; // corrupt key
+                    base = q.clone();
+                    break;
+                }
+                if (!base) base = node.quaternion.clone();
+                surfaces[m[1]] = { node, base, axis };
+            }
+            console.log('control surfaces captured:', Object.keys(surfaces));
+        }
+
+        function setSurface(name, delta) {
+            const s = surfaces[name];
+            if (!s) return;
+            s.node.quaternion.copy(s.base)
+                .multiply(new THREE.Quaternion().setFromAxisAngle(s.axis, delta));
+        }
+
+        const flight = {
+            pos: new THREE.Vector3(),
+            vel: new THREE.Vector3(), // world velocity vector (forces model)
+            speed: 0,
+            throttle: 0,
+            pitch: 0,
+            roll: 0,
+            yaw: 0
+        };
+        // commanded surface deflections (radians) — what the eye sees move
+        const defl = { ail: 0, elev: 0, rud: 0 };
+        // flip any of these to -1 if a surface visually deflects the wrong way
+        const AILERON_SIGN = 1;
+        const ELEVATOR_SIGN = 1;
+        const RUDDER_SIGN = 1;
+        let lookYaw = 0, lookPitch = 0;
+        let looking = false;
+        let lastX = 0, lastY = 0;
+        let camDist = 38; // chase distance; the scroll wheel zooms it
+
+        // flap system: staged Fowler flaps (F extends a notch, Shift+F retracts)
+        const FLAP_NOTCHES = [0, 0.0175, 0.087, 0.262, 0.524]; // 0, 1, 5, 15, 30 deg
+        const FLAP_RATE = 0.12; // rad/s of travel — slow hydraulics
+        let flapIndex = 0;      // commanded notch
+        let flapPos = 0;        // actual deflection (rad), eased
+        const flapPanels = [];
+
+        // keyboard controls: W/S throttle, A/D roll, arrows pitch
+        const keys = new Set();
+        window.addEventListener('keydown', (e) => {
+            keys.add(e.code);
+            if (e.repeat) return;
+            if (e.code === 'KeyF') {
+                if (e.shiftKey) flapIndex = Math.max(0, flapIndex - 1);
+                else flapIndex = Math.min(FLAP_NOTCHES.length - 1, flapIndex + 1);
+            }
+        });
+        window.addEventListener('keyup', (e) => { keys.delete(e.code); });
+
+        // hold the left button to look around; release and the view stays put
+        window.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            looking = true;
+            lastX = e.clientX;
+            lastY = e.clientY;
+        });
+        window.addEventListener('mouseup', (e) => {
+            if (e.button === 0) looking = false;
+        });
+        window.addEventListener('dblclick', () => {
+            lookYaw = 0;
+            lookPitch = 0;
+            camDist = 38; // reset view and zoom
+        });
+        window.addEventListener('mousemove', (e) => {
+            if (!looking) return;
+            lookYaw -= (e.clientX - lastX) * 0.006;
+            lookPitch += (e.clientY - lastY) * 0.006;
+            lookPitch = THREE.MathUtils.clamp(lookPitch, -1.45, 1.45);
+            lastX = e.clientX;
+            lastY = e.clientY;
+        });
+        window.addEventListener('wheel', (e) => {
+            // zoom the camera in/out (throttle lives on W/S)
+            camDist = THREE.MathUtils.clamp(camDist * (e.deltaY > 0 ? 1.12 : 0.89), 8, 180);
+        });
+
+        const hud = document.createElement('div');
+        hud.style.cssText = 'position:fixed;top:12px;left:14px;color:#fff;' +
+            'font:600 14px/1.7 Consolas,monospace;text-shadow:0 1px 3px rgba(0,0,0,0.75);' +
+            'pointer-events:none;white-space:pre;';
+        document.body.appendChild(hud);
+
+        // aircraft performance constants — the forces-based flight model
+        const AC = {
+            mass: 40000,       // kg
+            wingArea: 120,     // m^2
+            thrustMax: 100000, // N
+            CLalpha: 6.5,      // lift-curve slope (per rad)
+            CLmax: 1.7,        // maximum lift coefficient
+            alphaStall: 0.26,  // stall angle of attack (~15 deg)
+            CD0: 0.06,         // parasite drag coefficient (airbrake multiplies)
+            CDk: 0.05,         // induced drag factor
+            rho: 1.225         // sea-level air density
+        };
+        const ROTATE_SPEED = 46; // speed needed to raise the nose on takeoff
+
+        function updateFlight(dt) {
+            if (!aircraft) return;
+            const onGround = flight.pos.y <= groundY + 0.05;
+
+            // ---- pilot input (W/S throttle, A/D roll, arrows pitch) ----
+            const held = (c) => (keys.has(c) ? 1 : 0);
+            flight.throttle = THREE.MathUtils.clamp(
+                flight.throttle + (held('KeyW') - held('KeyS')) * dt * 0.12, 0, 1);
+            const ailCmd = held('KeyA') - held('KeyD');            // + rolls left
+            const yawCmd = held('KeyQ') - held('KeyE');             // + yaws left
+            const elevWorld = held('ArrowDown') - held('ArrowUp');  // Down = nose up (inverted)
+            const rudCmd = onGround
+                ? THREE.MathUtils.clamp(ailCmd + yawCmd, -1, 1)
+                : (yawCmd + defl.ail * 0.45);
+
+            // airbrake: panels deploy; the drag term does the physics
+            if (airbrakeOn) brakeT = Math.min(1, brakeT + dt / 0.7);
+            else brakeT = Math.max(0, brakeT - dt / 0.7);
+            const sT = brakeT * brakeT * (3 - 2 * brakeT);
+            for (const p of spoilerPanels) p.rotation.x = -1.0 * sT;
+
+            // flaps: hydraulic easing to the commanded notch + Fowler motion
+            // (slide aft while the trailing edge swings down)
+            flapPos += THREE.MathUtils.clamp(
+                FLAP_NOTCHES[flapIndex] - flapPos, -FLAP_RATE * dt, FLAP_RATE * dt);
+            const flapFrac = flapPos / FLAP_NOTCHES[FLAP_NOTCHES.length - 1];
+            for (const f of flapPanels) {
+                f.group.position.copy(f.base)
+                    .addScaledVector(new THREE.Vector3(0, 0, 1), f.ext * Math.pow(flapFrac, 0.7));
+                f.group.rotation.x = flapPos;
+            }
+
+            // ---- airdata: velocity, angle of attack, sideslip ----
+            const speed = flight.vel.length();
+            flight.speed = speed;
+            const qDyn = 0.5 * AC.rho * AC.wingArea * speed * speed; // dynamic pressure * wing area
+            const fwd = new THREE.Vector3(0, 0, -1).applyEuler(aircraft.rotation);
+            const up = new THREE.Vector3(0, 1, 0).applyEuler(aircraft.rotation);
+            const right = new THREE.Vector3(1, 0, 0).applyEuler(aircraft.rotation);
+            const velDir = speed > 1 ? flight.vel.clone().divideScalar(speed) : fwd.clone();
+            const aoa = Math.atan2(-flight.vel.dot(up), flight.vel.dot(fwd));
+            const slip = right.dot(velDir);
+
+            // ---- wing: lift curve with a real stall break ----
+            const WING_INCIDENCE = 0.07; // ~4 deg: auto-liftoff near 400 km/h clean
+            const flapCL = flapPos * 1.9;                 // flap camber lift
+            const alphaStall = AC.alphaStall - flapPos * 0.08;
+            const effAoa = aoa + WING_INCIDENCE;
+            let stalled = false;
+            let CL = AC.CLalpha * effAoa + flapCL;
+            if (Math.abs(effAoa) > alphaStall) {
+                stalled = true;
+                const over = Math.abs(effAoa) - alphaStall;
+                CL = Math.sign(effAoa) * (AC.CLmax + flapCL * 0.8) * Math.max(0.45, 1 - over * 1.2);
+            }
+            const clCap = AC.CLmax + flapCL * 0.8;
+            CL = THREE.MathUtils.clamp(CL, -clCap, clCap);
+            const CD = AC.CD0 * (1 + brakeT * 1.6 + flapPos * 1.9) + AC.CDk * CL * CL;
+            const liftN = qDyn * CL; // total lift force
+
+            // physics-derived speeds for the current flap setting
+            const vStall = Math.sqrt((2 * AC.mass * 9.8) / (AC.rho * AC.wingArea * clCap));
+            const vRotate = 1.15 * vStall;
+
+            // ---- forces -> acceleration (weight, thrust, drag, lift, side) ----
+            const liftDir = up.clone().addScaledVector(velDir, -up.dot(velDir));
+            if (liftDir.lengthSq() < 1e-6) liftDir.copy(up);
+            else liftDir.normalize();
+            const acc = new THREE.Vector3(0, -9.8, 0); // weight
+            // reverse thrust: hold R on the ground — 40% power backwards
+            const reversing = held('KeyR') && onGround && flight.throttle > 0.02;
+            const thrustN = (reversing ? -0.4 : 1) * AC.thrustMax * flight.throttle;
+            acc.addScaledVector(fwd, thrustN / AC.mass);
+            acc.addScaledVector(velDir, -qDyn * CD / AC.mass);
+            acc.addScaledVector(liftDir, qDyn * CL / AC.mass);
+            acc.addScaledVector(right, -qDyn * 0.35 * slip / AC.mass);
+
+            // ---- attitude rates (heavy-airliner feel) ----
+            const q = Math.min(1.15, speed / 55);
+            let rollRate = defl.ail * 0.7 * q;
+            let pitchRate = defl.elev * 0.55 * q;
+            let yawRate = defl.rud * 0.22 * q + yawCmd * 0.18 * q; // rudder pedals
+            if (ailCmd === 0 && !onGround) rollRate *= 0.08; // stop residual roll quickly
+
+            if (onGround) {
+                yawRate += (ailCmd + yawCmd) * 0.5 * Math.min(speed / 30, 1); // nose-wheel steering
+                rollRate = -flight.roll * 4;                        // wings stay level
+                pitchRate = Math.max(0, pitchRate);                 // nose cannot dig in
+                // plenty of lift on the run: she rotates herself (auto-liftoff)
+                if (liftN > 0.92 * AC.mass * 9.8) pitchRate = Math.max(pitchRate, 0.1);
+                else if (speed < vRotate) pitchRate = 0;            // too slow to rotate
+                // insufficient lift: the nose settles back down on its own
+                if (liftN < 0.6 * AC.mass * 9.8 && flight.pitch > 0) {
+                    flight.pitch = Math.max(0, flight.pitch - 0.3 * dt);
+                }
+            } else {
+                const lean = Math.atan2(Math.sin(flight.roll), Math.cos(flight.roll));
+
+                // rudder side-effects: the nose dips and she rolls into the yaw
+                pitchRate -= Math.abs(yawCmd) * 0.1 * q;
+                rollRate += yawCmd * 0.25 * q;
+
+                // coordinated turn from bank (standard rate, arcade-quickened)
+                yawRate += Math.min(0.6, 2.5 * 9.8 *
+                    Math.tan(THREE.MathUtils.clamp(lean, -1.2, 1.2)) / Math.max(25, speed));
+
+                // ---- turn assist: automatic back-pressure ----
+                // holding height in a bank needs extra lift (load factor
+                // 1/cos(bank)); apply it as gentle auto nose-up so a banked
+                // turn just works, like GeoFS
+                const loadFactor = 1 / Math.max(0.3, Math.cos(lean));
+                if (!stalled) pitchRate += (loadFactor - 1) * 0.35;
+
+                // keep banks sensible: resist rolling past ~65 deg
+                if (Math.abs(lean) > 1.15) rollRate *= 0.25;
+
+                if (stalled) {
+                    // keep her FLYABLE through the stall: the automatic
+                    // nose-drop yields whenever the pilot pulls or pushes,
+                    // and the wings level themselves gently
+                    const over = Math.abs(effAoa) - AC.alphaStall;
+                    if (Math.abs(elevWorld) < 0.5) pitchRate -= over * 0.25;
+                    rollRate += -Math.sin(lean) * 0.3;
+                }
+            }
+
+            // elevator: Up always means up (flips when inverted) — EXCEPT in a
+            // stall, where raw body control keeps recovery predictable
+            const elevCmd = stalled ? elevWorld : elevWorld * Math.cos(flight.roll);
+
+            // surfaces move at servo speed toward the commanded deflection
+            const servo = Math.min(1, dt * 3);
+            defl.ail += (ailCmd * 0.35 - defl.ail) * servo;
+            defl.elev += (elevCmd * 0.35 - defl.elev) * servo;
+            defl.rud += (rudCmd * 0.28 - defl.rud) * servo;
+
+            flight.roll += rollRate * dt;   // bank holds when you let go
+            flight.pitch += pitchRate * dt; // unbounded pitch: loops allowed
+            if (onGround) flight.pitch = Math.min(flight.pitch, 0.23); // tail-strike limit
+            flight.yaw += yawRate * dt;
+            aircraft.rotation.set(flight.pitch, flight.yaw, flight.roll, 'YXZ');
+
+            // ---- integrate velocity and position ----
+            flight.vel.addScaledVector(acc, dt);
+            if (onGround) {
+                flight.vel.y = Math.max(0, flight.vel.y);
+                const hs = Math.hypot(flight.vel.x, flight.vel.z);
+                if (hs > 0.01) {
+                    const dec = Math.min(hs, (flight.throttle < 0.02 ? 0.6 : 0.06) * dt
+                        + (held('KeyG') ? 2.5 * dt : 0)); // wheel brakes (hold G)
+                    flight.vel.x -= (flight.vel.x / hs) * dec;
+                    flight.vel.z -= (flight.vel.z / hs) * dec;
+                }
+            }
+            flight.pos.addScaledVector(flight.vel, dt);
+            if (flight.pos.y < groundY) {
+                flight.pos.y = groundY;
+                flight.vel.y = Math.max(0, flight.vel.y);
+            }
+            aircraft.position.copy(flight.pos);
+
+            // drive the model's real control surfaces + fans:
+            // opposite ailerons for roll, both elevators for pitch, rudder for yaw
+            setSurface('aileron_left', AILERON_SIGN * defl.ail);
+            setSurface('aileron_right', AILERON_SIGN * -defl.ail);
+            setSurface('elevator_left', ELEVATOR_SIGN * -defl.elev);
+            setSurface('elevator_right', ELEVATOR_SIGN * -defl.elev);
+            setSurface('rudder', RUDDER_SIGN * defl.rud);
+            if (fanAction) {
+                fanAction.timeScale = (reversing ? -1 : 1) * (0.15 + flight.throttle * 2.4);
+            }
+
+            // upright chase camera: follows only the plane's HEADING, so it
+            // never flips through loops or rolls; the free-look angles spin
+            // the camera around the plane on top of that
+            const lookSpin = new THREE.Euler(lookPitch, lookYaw, 0, 'YXZ');
+            const camOffset = new THREE.Vector3(0, 0.26, 1).normalize().multiplyScalar(camDist)
+                .applyEuler(new THREE.Euler(0, flight.yaw, 0))
+                .applyEuler(lookSpin);
+            const desired = flight.pos.clone().add(camOffset);
+            camera.position.lerp(desired, Math.min(1, dt * 1.2)); // slow, gentle chase
+            camera.lookAt(flight.pos.x, flight.pos.y + 4, flight.pos.z);
+
+            const targetFov = 60 + flight.speed * 0.06;
+            camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 0.8); // calm FOV
+            camera.updateProjectionMatrix();
+
+            // HUD
+            const bars = '#'.repeat(Math.round(flight.throttle * 20)).padEnd(20, '-');
+            hud.textContent =
+                `Throttle  ${bars} ${(flight.throttle * 100).toFixed(0).padStart(3)}%\n` +
+                `Speed     ${(flight.speed * 3.6).toFixed(0).padStart(3)} km/h\n` +
+                `Altitude  ${Math.max(0, flight.pos.y - groundY).toFixed(0).padStart(4)} m\n` +
+                `AoA       ${(effAoa * 57.3).toFixed(1)} deg${stalled ? '   << STALL >>' : ''}\n` +
+                `Flaps     ${flapIndex === 0 ? 'UP' : flapIndex + '/4  ' + (flapPos * 57.3).toFixed(0) + ' deg'}   Vr ${Math.round(vRotate * 3.6)} km/h\n` +
+                (onGround && elevWorld > 0 && speed < vRotate ? '** TOO SLOW FOR TAKEOFF **\n' : '') +
+                `Airbrake  ${airbrakeOn ? 'ON' : 'OFF'}   R: reverse   G: brakes\n` +
+                `W/S: throttle   A/D: roll   Q/E: yaw   Arrows: pitch (inv)   F: flaps   B: airbrake`;
+        }
 
         // ---------- Handle window resize ----------
         window.addEventListener('resize', () => {
@@ -248,8 +1225,8 @@
         function animate() {
             requestAnimationFrame(animate);
             const dt = Math.min(clock.getDelta(), 0.05);
-            if (aircraftMixer) aircraftMixer.update(dt); // the model's own clip
-            controls.update();
+            if (aircraftMixer) aircraftMixer.update(dt); // the fans clip
+            updateFlight(dt);
             renderer.render(scene, camera);
         }
         animate();
