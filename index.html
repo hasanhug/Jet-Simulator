@@ -4,22 +4,32 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Jet Simulator</title>
+    <meta name="claude:search" content="Jet Simulator is a browser flight game with two flyable aircraft: a passenger airliner and an F/A-18-class fighter jet. Take off from a runway, fly a timed twelve-gate circuit, loop and roll, and land. A cockpit-style HUD shows speed, altitude, G and angle of attack. It plays like a lightweight GeoFS or Ace Combat in free flight.">
     <style>
         html, body {
+            box-sizing: border-box;
             margin: 0;
             padding: 0;
             overflow: hidden;
             height: 100%;
+            background: #0b0f08;
         }
         canvas {
             display: block;
         }
+        #stage {
+            width: 100%;
+            height: 100%;
+        }
     </style>
 </head>
 <body>
+    <div id="stage"></div>
     <!-- Embedded copy of the aircraft model so the game runs from a plain
          double-click (file:// pages cannot fetch local .glb files). -->
     <script src="model.js"></script>
+    <script src="jetModel.js"></script>
+    <script src="flightmodel.js"></script>
     <script type="importmap">
     {
         "imports": {
@@ -31,7 +41,10 @@
     <script type="module">
         import * as THREE from 'three';
         import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        console.log('build: JET-REAL-1'); // cache check: the console must say JET-REAL-1
         import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+        const stage = document.getElementById('stage'); // the canvas fills this, not the window
 
         // ---------- Scene ----------
         const scene = new THREE.Scene();
@@ -41,7 +54,7 @@
         // ---------- Camera ----------
         const camera = new THREE.PerspectiveCamera(
             60,
-            window.innerWidth / window.innerHeight,
+            stage.clientWidth / Math.max(1, stage.clientHeight),
             0.1,
             20000
         );
@@ -49,14 +62,14 @@
 
         // ---------- Renderer ----------
         const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setSize(stage.clientWidth, Math.max(1, stage.clientHeight));
         renderer.setPixelRatio(window.devicePixelRatio);
         renderer.shadowMap.enabled = false; // all shadows disabled
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping; // filmic tone mapping for PBR
         renderer.toneMappingExposure = 1.0;
-        document.body.appendChild(renderer.domElement);
+        stage.appendChild(renderer.domElement);
 
         // ---------- Controls (drag to look around) ----------
         const controls = new OrbitControls(camera, renderer.domElement);
@@ -129,7 +142,7 @@
                 const r = 40 + Math.random() * 120;
                 const light = Math.random() > 0.5;
                 const patch = g.createRadialGradient(x, y, 0, x, y, r);
-                patch.addColorStop(0, light ? 'rgba(120, 180, 90, 0.25)' : 'rgba(30, 70, 35, 0.25)');
+                patch.addColorStop(0, light ? 'rgba(120, 180, 90, 0.10)' : 'rgba(30, 70, 35, 0.10)');
                 patch.addColorStop(1, 'rgba(0, 0, 0, 0)');
                 g.fillStyle = patch;
                 g.fillRect(x - r, y - r, r * 2, r * 2);
@@ -164,6 +177,95 @@
         ground.rotation.x = -Math.PI / 2; // lay the plane flat (XZ)
         ground.receiveShadow = true;
         scene.add(ground);
+
+        // ---------- World dressing: runway, clouds, sun glare, vignette ----------
+        let clouds = [];
+        let runwayGroup = null;
+        let glareSprites = [];
+        let g1Vignette = null;
+        const _sunDir = new THREE.Vector3();
+        (function buildWorld() {
+            // runway strip along -Z from the spawn point
+            const rw = new THREE.Group();
+            const asphalt = new THREE.Mesh(
+                new THREE.PlaneGeometry(45, 1600),
+                new THREE.MeshStandardMaterial({ color: 0x3a3d40, roughness: 0.95, metalness: 0 }));
+            asphalt.rotation.x = -Math.PI / 2;
+            asphalt.position.set(0, 0.04, -700);
+            rw.add(asphalt);
+            const paint = new THREE.MeshStandardMaterial({ color: 0xd8d8d2, roughness: 0.9 });
+            for (let z = -1450; z < 40; z += 60) { // centreline dashes
+                const dash = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 30), paint);
+                dash.rotation.x = -Math.PI / 2;
+                dash.position.set(0, 0.05, z);
+                rw.add(dash);
+            }
+            for (const sx of [-1, 1]) { // edge lines
+                const line = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 1600), paint);
+                line.rotation.x = -Math.PI / 2;
+                line.position.set(sx * 20, 0.05, -700);
+                rw.add(line);
+            }
+            for (const sx of [-1, 1]) { // threshold stripes
+                for (let i = 0; i < 6; i++) {
+                    const s = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 24), paint);
+                    s.rotation.x = -Math.PI / 2;
+                    s.position.set(sx * (3 + i * 3.2), 0.05, 60);
+                    rw.add(s);
+                }
+            }
+            runwayGroup = rw;
+            scene.add(rw);
+
+            // soft cloud sprites
+            const cloudTex = (() => {
+                const c = document.createElement('canvas');
+                c.width = c.height = 128;
+                const g = c.getContext('2d');
+                const gr = g.createRadialGradient(64, 64, 8, 64, 64, 62);
+                gr.addColorStop(0, 'rgba(255,255,255,0.9)');
+                gr.addColorStop(0.6, 'rgba(255,255,255,0.45)');
+                gr.addColorStop(1, 'rgba(255,255,255,0)');
+                g.fillStyle = gr;
+                g.fillRect(0, 0, 128, 128);
+                return new THREE.CanvasTexture(c);
+            })();
+            for (let i = 0; i < 46; i++) {
+                const grp = new THREE.Group();
+                const n = 3 + Math.floor(Math.random() * 3);
+                for (let k = 0; k < n; k++) {
+                    const m = new THREE.Sprite(new THREE.SpriteMaterial({
+                        map: cloudTex, transparent: true,
+                        opacity: 0.5 + Math.random() * 0.3, depthWrite: false
+                    }));
+                    m.scale.setScalar(220 + Math.random() * 260);
+                    m.position.set((Math.random() - 0.5) * 260, (Math.random() - 0.5) * 60, (Math.random() - 0.5) * 200);
+                    grp.add(m);
+                }
+                grp.position.set((Math.random() - 0.5) * 9000, 380 + Math.random() * 450, (Math.random() - 0.5) * 9000);
+                scene.add(grp);
+                clouds.push(grp);
+            }
+
+            // sun: a core and a soft halo, kept at sky distance from the camera
+            // (they used to hang 400 m above the airfield and white out the view)
+            for (const [scale, op] of [[1700, 0.9], [5200, 0.28]]) {
+                const gl = new THREE.Sprite(new THREE.SpriteMaterial({
+                    map: cloudTex, color: 0xfff2cc, transparent: true, opacity: op,
+                    blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+                }));
+                gl.scale.setScalar(scale);
+                glareSprites.push(gl);
+                scene.add(gl);
+            }
+
+            // cinematic vignette
+            const vig = document.createElement('div');
+            vig.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:800;' +
+                'background:radial-gradient(ellipse at center, rgba(0,0,0,0) 62%, rgba(0,0,0,0.38) 100%);';
+            g1Vignette = vig;
+            document.body.appendChild(vig);
+        })();
 
         // Loop subdivision: adds faces to the existing geometry and smooths
         // toward the limit surface. UVs are interpolated; boundary vertices
@@ -657,6 +759,20 @@
                 groundY = aircraftGroup.position.y;
                 flight.yaw = 0;
 
+                // remember this plane for the tab swap
+                passengerGroup = aircraftGroup;
+                passengerModel = model;
+                passengerClip = gltf.animations[0];
+                tabs.style.display = 'flex';
+                refreshTabs();
+                ensureJetGLB(); // preload the jet so its tab switches instantly
+
+                // local-space box for attitude-aware ground contact
+                const bb = new THREE.Box3().setFromObject(aircraftGroup);
+                AC.scale = aircraftGroup.scale.x;
+                AC.boxCenter = bb.getCenter(new THREE.Vector3()).sub(aircraftGroup.position).divideScalar(AC.scale);
+                AC.half = bb.getSize(new THREE.Vector3()).multiplyScalar(0.5 / AC.scale);
+
               } catch (e) {
                     console.error(e);
                     showLoadError(e);
@@ -679,7 +795,7 @@
         let brakeT = 0;
 
         window.addEventListener('keydown', (e) => {
-            if (e.key === 'b' || e.key === 'B') airbrakeOn = !airbrakeOn;
+            if ((e.key === 'b' || e.key === 'B') && currentPlane === 'passenger') airbrakeOn = !airbrakeOn;
         });
 
         function buildSpoilers(aircraft, tex) {
@@ -823,13 +939,17 @@
             const box = new THREE.Box3().setFromObject(aircraft);
             const inv = aircraft.matrixWorld.clone().invert();
 
-            // find the wing's trailing edge at an inboard probe station
-            const probeX = Math.max(3, box.max.x * 0.3);
-            let te = null;
-            for (let z = box.min.z; z <= box.max.z; z += 0.4) {
-                if (topAt(probeX, z) !== null) te = z;
-            }
-            if (te === null) return;
+            // find the trailing edge PER PANEL STATION. Probing inboard hit
+            // the fuselage — which runs all the way to the tail — and put
+            // the anchors in empty air; out on the wing the last surface a
+            // downward ray hits IS the trailing edge.
+            const findTE = (x) => {
+                let last = null;
+                for (let z = box.min.z; z <= box.max.z; z += 0.3) {
+                    if (topAt(x, z) !== null) last = z;
+                }
+                return last;
+            };
 
             const panelMat = new THREE.MeshStandardMaterial({
                 color: 0xdfe3e8, metalness: 0.2, roughness: 1.0,
@@ -837,16 +957,18 @@
                 roughnessMap: tex.roughnessMap, side: THREE.DoubleSide
             });
 
-            // two panels per wing, inboard of the ailerons
+            // two wide panels per wing, hard against the fuselage edge
             const chord = 1.4;
             const defs = [];
             for (const side of [-1, 1]) {
-                for (const [f0, f1] of [[0.26, 0.37], [0.40, 0.50]]) {
+                for (const [f0, f1] of [[0.48, 0.62], [0.64, 0.78]]) {
                     defs.push({ xc: side * box.max.x * (f0 + f1) / 2, width: box.max.x * (f1 - f0) });
                 }
             }
             for (const d of defs) {
-                const zf = te - chord - 0.25; // forward edge of the panel
+                const te = findTE(Math.abs(d.xc)); // trailing edge at this station
+                if (te === null) continue;
+                const zf = te - chord - 0.25;      // forward edge of the panel
                 const y = topAt(d.xc, zf + chord * 0.5);
                 if (y === null) continue;
                 const anchor = new THREE.Vector3(d.xc, y, zf).applyMatrix4(inv);
@@ -863,6 +985,9 @@
                 flapPanels.push({ group, base: anchor.clone(), ext: 0.75 });
             }
             console.log('flap panels built:', flapPanels.length);
+            if (flapPanels.length === 0) {
+                showLoadError('Flaps: could not find the wing trailing edge');
+            }
         }
 
         // ---------- Control surfaces + flight model ----------
@@ -883,9 +1008,9 @@
                 if (!m || !names.includes(m[1])) continue;
                 const node = nodes[m[1]];
                 if (!node || track.values.length < 8) continue;
-                // The exporter wrote a corrupt first key on some tracks (non-
-                // unit quaternions), so scan consecutive VALID keys and take
-                // the swing axis from the largest clean rotation between them.
+                // Swing axis: the largest rotation between two consecutive keys
+                // of the model's own track. Any malformed (non-unit) key is
+                // simply skipped.
                 const nKeys = track.values.length / 4;
                 const qAt = (i) => new THREE.Quaternion(
                     track.values[i * 4], track.values[i * 4 + 1],
@@ -893,7 +1018,7 @@
                 let axis = null, bestAngle = 0;
                 for (let i = 0; i < nKeys - 1; i++) {
                     const qa = qAt(i), qb = qAt(i + 1);
-                    if (Math.abs(qa.lengthSq() - 1) > 0.01) continue; // corrupt key
+                    if (Math.abs(qa.lengthSq() - 1) > 0.01) continue; // skip a malformed key
                     if (Math.abs(qb.lengthSq() - 1) > 0.01) continue;
                     const rel = qa.clone().invert().multiply(qb); // qa^-1 * qb
                     const angle = 2 * Math.acos(Math.min(1, Math.abs(rel.w)));
@@ -904,12 +1029,11 @@
                     }
                 }
                 if (!axis) axis = new THREE.Vector3(1, 0, 0);
-                // resting pose: same rule — if the first key is corrupt (it
-                // left the rudder parked sideways), use the first VALID key
+                // resting pose: the first well-formed key of the track
                 let base = null;
                 for (let i = 0; i < nKeys; i++) {
                     const q = qAt(i);
-                    if (Math.abs(q.lengthSq() - 1) > 0.01) continue; // corrupt key
+                    if (Math.abs(q.lengthSq() - 1) > 0.01) continue; // skip a malformed key
                     base = q.clone();
                     break;
                 }
@@ -940,7 +1064,7 @@
         // flip any of these to -1 if a surface visually deflects the wrong way
         const AILERON_SIGN = 1;
         const ELEVATOR_SIGN = 1;
-        const RUDDER_SIGN = 1;
+        const RUDDER_SIGN = -1; // rudder swings opposite to the nose's yaw, per physics
         let lookYaw = 0, lookPitch = 0;
         let looking = false;
         let lastX = 0, lastY = 0;
@@ -957,10 +1081,27 @@
         const keys = new Set();
         window.addEventListener('keydown', (e) => {
             keys.add(e.code);
+            if (e.code === 'Space' || e.code === 'PageUp' || e.code === 'PageDown') e.preventDefault();
             if (e.repeat) return;
-            if (e.code === 'KeyF') {
+            if (e.code === 'KeyH') {
+                hud.style.display = (hud.style.display === 'none') ? 'block' : 'none';
+            }
+            if (e.code === 'KeyF' && currentPlane === 'passenger') {
                 if (e.shiftKey) flapIndex = Math.max(0, flapIndex - 1);
                 else flapIndex = Math.min(FLAP_NOTCHES.length - 1, flapIndex + 1);
+            }
+            if (currentPlane === 'jet') {
+                if (e.code === 'KeyF') { // flaps: F one notch down, Shift+F one notch up
+                    JF.flapIdx = e.shiftKey ? Math.max(0, JF.flapIdx - 1) : Math.min(4, JF.flapIdx + 1);
+                } else if (e.code === 'KeyB') {
+                    JF.airbrakeOn = !JF.airbrakeOn;
+                } else if (e.code === 'KeyL' || e.code === 'KeyG') {
+                    JF.gearUp = !JF.gearUp;
+                } else if (e.code === 'KeyC') {
+                    JF.canopyOpen = !JF.canopyOpen;
+                } else if (e.code === 'KeyR') {
+                    resetJet(0); // back to the runway threshold, run restarted
+                }
             }
         });
         window.addEventListener('keyup', (e) => { keys.delete(e.code); });
@@ -978,7 +1119,7 @@
         window.addEventListener('dblclick', () => {
             lookYaw = 0;
             lookPitch = 0;
-            camDist = 38; // reset view and zoom
+            camDist = currentPlane === 'jet' ? 14 : 38; // reset view and zoom
         });
         window.addEventListener('mousemove', (e) => {
             if (!looking) return;
@@ -994,9 +1135,11 @@
         });
 
         const hud = document.createElement('div');
-        hud.style.cssText = 'position:fixed;top:12px;left:14px;color:#fff;' +
-            'font:600 14px/1.7 Consolas,monospace;text-shadow:0 1px 3px rgba(0,0,0,0.75);' +
-            'pointer-events:none;white-space:pre;';
+        hud.style.cssText = 'position:fixed;top:12px;left:14px;color:#39ff88;' +
+            'font:600 13px/1.75 Consolas,monospace;text-shadow:0 0 8px rgba(57,255,136,.45);' +
+            'background:rgba(4,12,8,.72);padding:10px 14px;border-radius:10px;border:1px solid #1d5c3a;' +
+            'pointer-events:none;white-space:pre;z-index:900;';
+        hud.textContent = 'UP / DOWN      nose down / nose up\nLEFT / RIGHT   roll\nA / D          rudder\nW / S          throttle\nF / Shift+F    flaps\nB airbrake   R reverse thrust\nSPACE or G   wheel brakes\n\nDrag mouse: look    Scroll: zoom\nH  hide this';
         document.body.appendChild(hud);
 
         // aircraft performance constants — the forces-based flight model
@@ -1009,21 +1152,200 @@
             alphaStall: 0.26,  // stall angle of attack (~15 deg)
             CD0: 0.06,         // parasite drag coefficient (airbrake multiplies)
             CDk: 0.05,         // induced drag factor
-            rho: 1.225         // sea-level air density
+            rho: 1.225,        // sea-level air density
+            ailRight: 1,       // per-plane rig signs (swapped with the T key)
+            rudSign: 1,
+            agile: 1.0         // control-rate multiplier (jet = 1.9)
         };
         const ROTATE_SPEED = 46; // speed needed to raise the nose on takeoff
 
+        // ---------- cockpit instruments: classic avionics green-on-black ----------
+        const AV = '#39ff88';
+        const dash = document.createElement('div');
+        dash.style.cssText = 'position:fixed;left:50%;bottom:6px;transform:translateX(-50%);' +
+            'display:flex;gap:6px;align-items:flex-end;flex-wrap:nowrap;justify-content:center;' +
+            'padding:6px 10px;border-radius:12px;background:rgba(4,12,8,0.82);' +
+            'box-shadow:0 0 24px rgba(0,0,0,.6), inset 0 0 18px rgba(30,120,70,.25);' +
+            'z-index:900;pointer-events:none;';
+        document.body.appendChild(dash);
+
+        function makeDial(size, label, minV, maxV, arcs, withMarker, container = dash, accent = AV) {
+            const cx = size / 2, cy = size / 2, r = size / 2 - 8;
+            const fsT = Math.max(8, Math.round(size * 0.095));
+            const fsD = Math.max(9, Math.round(size * 0.115));
+            const fsL = Math.max(7, Math.round(size * 0.082));
+            const A0 = -120, A1 = 120; // degrees from 12 o'clock, clockwise
+            let ticks = '';
+            for (let i = 0; i <= 10; i++) {
+                const t = i / 10;
+                const a = (A0 + (A1 - A0) * t) * Math.PI / 180;
+                const x1 = cx + Math.sin(a) * (r - 7), y1 = cy - Math.cos(a) * (r - 7);
+                const x2 = cx + Math.sin(a) * r, y2 = cy - Math.cos(a) * r;
+                ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${accent}" stroke-width="2"/>`;
+                const lx = cx + Math.sin(a) * (r - 18), ly = cy - Math.cos(a) * (r - 18) + 4;
+                ticks += `<text x="${lx}" y="${ly}" fill="${accent}" font-size="${fsT}" text-anchor="middle" font-family="monospace">${Math.round(minV + (maxV - minV) * t)}</text>`;
+            }
+            let arcStr = '';
+            for (const arc of arcs || []) {
+                const f = (v) => (A0 + (A1 - A0) * (v - minV) / (maxV - minV)) * Math.PI / 180;
+                const a0 = f(arc.from), a1 = f(arc.to);
+                const large = (a1 - a0) > Math.PI ? 1 : 0;
+                arcStr += `<path d="M ${cx + Math.sin(a0) * (r - 3)} ${cy - Math.cos(a0) * (r - 3)} A ${r - 3} ${r - 3} 0 ${large} 1 ${cx + Math.sin(a1) * (r - 3)} ${cy - Math.cos(a1) * (r - 3)}" stroke="${arc.color}" stroke-width="5" fill="none" opacity="0.85"/>`;
+            }
+            const wrap = document.createElement('div');
+            wrap.style.cssText = 'display:flex;flex-direction:column;align-items:center;';
+            wrap.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+                <circle cx="${cx}" cy="${cy}" r="${r + 4}" fill="#04120a" stroke="#1d5c3a" stroke-width="2"/>
+                ${arcStr}${ticks}
+                ${withMarker ? `<g class="markerv"><polygon points="${cx - 4},6 ${cx + 4},6 ${cx},18" fill="#ffb020"/></g>` : ''}
+                <g class="needle"><polygon points="${cx - 4},${cy + 12} ${cx + 4},${cy + 12} ${cx},${cy - (r - 14)}" fill="#eafff2"/></g>
+                <circle cx="${cx}" cy="${cy}" r="5" fill="#eafff2"/>
+                <text class="digital" x="${cx}" y="${cy + r * 0.55}" fill="${accent}" font-size="${fsD}" text-anchor="middle" font-family="monospace"></text>
+                <text x="${cx}" y="13" fill="#2fbf6f" font-size="${fsL}" text-anchor="middle" font-family="monospace">${label}</text>
+            </svg>`;
+            container.appendChild(wrap);
+            const needle = wrap.querySelector('.needle');
+            const digital = wrap.querySelector('.digital');
+            const marker = wrap.querySelector('.markerv');
+            const ang = (v) => A0 + (A1 - A0) * THREE.MathUtils.clamp((v - minV) / (maxV - minV), 0, 1);
+            return {
+                set(value, display) {
+                    needle.setAttribute('transform', `rotate(${ang(value)} ${cx} ${cy})`);
+                    digital.textContent = display;
+                },
+                setMarker(value) {
+                    if (marker) marker.setAttribute('transform', `rotate(${ang(value)} ${cx} ${cy})`);
+                }
+            };
+        }
+
+        function makeCompass(size, container = dash, accent = AV) {
+            const cx = size / 2, cy = size / 2, r = size / 2 - 10;
+            let ticks = '';
+            for (let d = 0; d < 360; d += 10) {
+                const a = d * Math.PI / 180;
+                const big = d % 30 === 0;
+                const x1 = cx + Math.sin(a) * (r - (big ? 12 : 6)), y1 = cy - Math.cos(a) * (r - (big ? 12 : 6));
+                const x2 = cx + Math.sin(a) * r, y2 = cy - Math.cos(a) * r;
+                ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${accent}" stroke-width="${big ? 2 : 1}"/>`;
+                if (big) {
+                    const lab = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[d] || String(d / 10);
+                    const lx = cx + Math.sin(a) * (r - 22), ly = cy - Math.cos(a) * (r - 22) + 4;
+                    const fsB = Math.max(8, Math.round(size * 0.1));
+                    ticks += `<text x="${lx}" y="${ly}" fill="${accent}" font-size="${lab.length === 1 ? fsB : Math.max(6, fsB - 3)}" text-anchor="middle" font-family="monospace">${lab}</text>`;
+                }
+            }
+            const wrap = document.createElement('div');
+            wrap.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+                <circle cx="${cx}" cy="${cy}" r="${r + 4}" fill="#04120a" stroke="#1d5c3a" stroke-width="2"/>
+                <g class="card">${ticks}</g>
+                <polygon points="${cx - 5},12 ${cx + 5},12 ${cx},24" fill="#ffb020"/>
+                <text class="digital" x="${cx}" y="${cy + r * 0.62}" fill="${accent}" font-size="${Math.max(9, Math.round(size * 0.1))}" text-anchor="middle" font-family="monospace">000</text>
+                <text x="${cx}" y="13" fill="#2fbf6f" font-size="${Math.max(6, Math.round(size * 0.075))}" text-anchor="middle" font-family="monospace">HDG</text>
+            </svg>`;
+            container.appendChild(wrap);
+            const card = wrap.querySelector('.card');
+            const digital = wrap.querySelector('.digital');
+            return { set(hdg) {
+                card.setAttribute('transform', `rotate(${-hdg} ${cx} ${cy})`);
+                digital.textContent = String(Math.round(hdg) % 360).padStart(3, '0');
+            } };
+        }
+
+        const asi = makeDial(88, 'KM/H', 0, 500, [
+            { from: 180, to: 350, color: '#39ff88' },
+            { from: 350, to: 430, color: '#ffb020' },
+            { from: 430, to: 500, color: '#ff5544' }
+        ], true);
+        const alt = makeDial(88, 'ALT M', 0, 1000, []);
+        const vsi = makeDial(88, 'V/S M/S', -20, 20, []);
+        const aoaG = makeDial(88, 'AOA DEG', -5, 20, [
+            { from: 10, to: 15, color: '#ffb020' },
+            { from: 15, to: 20, color: '#ff5544' }
+        ]);
+        const compass = makeCompass(88);
+
+        const side = document.createElement('div');
+        side.style.cssText = 'display:flex;flex-direction:column;gap:6px;min-width:80px;';
+        dash.appendChild(side);
+        const thr = document.createElement('div');
+        thr.style.cssText = 'display:flex;gap:4px;align-items:stretch;';
+        thr.innerHTML = `<div style="flex:1;position:relative;height:46px;background:#04120a;border:1px solid #1d5c3a;border-radius:4px;overflow:hidden;">
+                <div class="thrFill" style="position:absolute;bottom:0;left:0;right:0;height:0%;background:linear-gradient(180deg,#39ff88,#1d5c3a);"></div>
+            </div>
+            <div style="writing-mode:vertical-rl;color:#2fbf6f;font:600 10px monospace;">THR</div>`;
+        side.appendChild(thr);
+        const fl = document.createElement('div');
+        fl.innerHTML = `<div style="color:#2fbf6f;font:600 10px monospace;margin-bottom:2px;">FLAPS</div>
+            <div style="position:relative;height:22px;background:#04120a;border:1px solid #1d5c3a;border-radius:4px;">
+                <div class="flLever" style="position:absolute;top:2px;bottom:2px;width:12px;border-radius:3px;background:#eafff2;left:2px;"></div>
+            </div>`;
+        side.appendChild(fl);
+        const lamps = {};
+        for (const [id, label] of [['airbrk', 'AIRBRK'], ['rev', 'REV'], ['brk', 'BRK']]) {
+            const d = document.createElement('div');
+            d.textContent = label;
+            d.style.cssText = 'text-align:center;font:700 10px monospace;padding:3px 0;border-radius:3px;' +
+                'color:#143322;background:#06180f;border:1px solid #1d5c3a;';
+            side.appendChild(d);
+            lamps[id] = d;
+        }
+        const thrFillEl = thr.querySelector('.thrFill');
+        const flLeverEl = fl.querySelector('.flLever');
+
+        const warn = document.createElement('div');
+        warn.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);' +
+            'font:700 26px monospace;letter-spacing:4px;color:#ff5544;' +
+            'text-shadow:0 0 14px rgba(255,60,40,.8);display:none;z-index:901;pointer-events:none;';
+        document.body.appendChild(warn);
+
+        function setLamp(el, on, color = AV) {
+            el.style.color = on ? '#140d02' : '#3a2a10';
+            el.style.background = on ? color : '#180f04';
+            el.style.boxShadow = on ? '0 0 10px ' + color : 'none';
+        }
+
+        function updateInstruments(d) {
+            asi.set(d.speedKmh, Math.round(d.speedKmh) + ' km/h');
+            asi.setMarker(d.vRotateKmh);
+            alt.set(d.alt % 1000, Math.round(d.alt) + ' m');
+            vsi.set(d.vs, (d.vs >= 0 ? '+' : '') + d.vs.toFixed(1) + ' m/s');
+            aoaG.set(d.aoaDeg, d.aoaDeg.toFixed(1) + ' deg');
+            compass.set(d.hdgDeg);
+            thrFillEl.style.height = (d.throttle * 100).toFixed(0) + '%';
+            flLeverEl.style.left = 'calc(' + (d.flapPos / 0.524 * 88).toFixed(1) + '% + 2px)';
+            setLamp(lamps.airbrk, d.airbrakeOn);
+            setLamp(lamps.rev, d.reversing);
+            setLamp(lamps.brk, d.brakes);
+            const msg = d.stalled ? 'STALL' : (d.tooSlow ? 'TOO SLOW FOR TAKEOFF' : '');
+            warn.style.display = msg ? 'block' : 'none';
+            warn.textContent = msg;
+        }
+
         function updateFlight(dt) {
             if (!aircraft) return;
-            const onGround = flight.pos.y <= groundY + 0.05;
+            if (currentPlane === 'jet') { // the jet flies its own simple model
+                updateJetFlight(dt);
+                return;
+            }
+            // ground contact is measured at the lowest point of the CURRENT
+            // attitude (support of the bounding box), so noses, tails and
+            // wingtips cannot sink below the surface
+            const eA = new THREE.Vector3(1, 0, 0).applyQuaternion(aircraft.quaternion);
+            const uA = new THREE.Vector3(0, 1, 0).applyQuaternion(aircraft.quaternion);
+            const fA = new THREE.Vector3(0, 0, -1).applyQuaternion(aircraft.quaternion);
+            const bottom = AC.scale * (AC.boxCenter.y -
+                (AC.half.x * Math.abs(eA.y) + AC.half.y * Math.abs(uA.y) + AC.half.z * Math.abs(fA.y)));
+            const gY = groundY; // single-game build: flat field
+            const onGround = flight.pos.y + bottom <= gY + 0.05;
 
-            // ---- pilot input (W/S throttle, A/D roll, arrows pitch) ----
+            // ---- pilot input: each plane flies its own control scheme ----
             const held = (c) => (keys.has(c) ? 1 : 0);
             flight.throttle = THREE.MathUtils.clamp(
                 flight.throttle + (held('KeyW') - held('KeyS')) * dt * 0.12, 0, 1);
-            const ailCmd = held('KeyA') - held('KeyD');            // + rolls left
-            const yawCmd = held('KeyQ') - held('KeyE');             // + yaws left
-            const elevWorld = held('ArrowDown') - held('ArrowUp');  // Down = nose up (inverted)
+            const ailCmd = held('ArrowLeft') - held('ArrowRight');     // + rolls left
+            const yawCmd = Math.max(-1, Math.min(1, held('KeyA') + held('KeyQ') - held('KeyD') - held('KeyE'))); // + yaws left
+            const elevWorld = held('ArrowDown') - held('ArrowUp');     // Down = nose up (inverted)
             const rudCmd = onGround
                 ? THREE.MathUtils.clamp(ailCmd + yawCmd, -1, 1)
                 : (yawCmd + defl.ail * 0.45);
@@ -1063,6 +1385,8 @@
             const effAoa = aoa + WING_INCIDENCE;
             let stalled = false;
             let CL = AC.CLalpha * effAoa + flapCL;
+            // the arcade jet never trips the stall machinery — mid-roll the
+            // AoA swings wildly and the stall recovery was fighting the roll
             if (Math.abs(effAoa) > alphaStall) {
                 stalled = true;
                 const over = Math.abs(effAoa) - alphaStall;
@@ -1070,7 +1394,8 @@
             }
             const clCap = AC.CLmax + flapCL * 0.8;
             CL = THREE.MathUtils.clamp(CL, -clCap, clCap);
-            const CD = AC.CD0 * (1 + brakeT * 1.6 + flapPos * 1.9) + AC.CDk * CL * CL;
+            const CD = AC.CD0 * (1 + brakeT * 1.6 + flapPos * 1.9) + AC.CDk * CL * CL
+                + Math.max(0, speed - 250) * 0.0006; // compressibility drag (fast jets)
             const liftN = qDyn * CL; // total lift force
 
             // physics-derived speeds for the current flap setting
@@ -1090,10 +1415,10 @@
             acc.addScaledVector(liftDir, qDyn * CL / AC.mass);
             acc.addScaledVector(right, -qDyn * 0.35 * slip / AC.mass);
 
-            // ---- attitude rates (heavy-airliner feel) ----
+            // ---- attitude rates (agility scales per plane: jet vs airliner) ----
             const q = Math.min(1.15, speed / 55);
-            let rollRate = defl.ail * 0.7 * q;
-            let pitchRate = defl.elev * 0.55 * q;
+            let rollRate = defl.ail * 0.7 * q * AC.agile;
+            let pitchRate = defl.elev * 0.55 * q * AC.agile;
             let yawRate = defl.rud * 0.22 * q + yawCmd * 0.18 * q; // rudder pedals
             if (ailCmd === 0 && !onGround) rollRate *= 0.08; // stop residual roll quickly
 
@@ -1103,10 +1428,18 @@
                 pitchRate = Math.max(0, pitchRate);                 // nose cannot dig in
                 // plenty of lift on the run: she rotates herself (auto-liftoff)
                 if (liftN > 0.92 * AC.mass * 9.8) pitchRate = Math.max(pitchRate, 0.1);
-                else if (speed < vRotate) pitchRate = 0;            // too slow to rotate
-                // insufficient lift: the nose settles back down on its own
-                if (liftN < 0.6 * AC.mass * 9.8 && flight.pitch > 0) {
-                    flight.pitch = Math.max(0, flight.pitch - 0.3 * dt);
+                else if (speed < vRotate) {
+                    // below Vr the elevator still works, but weakly — the nose
+                    // bobs up a little rather than rotating properly
+                    pitchRate *= Math.max(0.3, speed / vRotate);
+                }
+                // not enough lift to hold the nose up: it settles back onto the
+                // nose wheel — gently while pulling, quickly when released
+                if (liftN < 0.75 * AC.mass * 9.8 && flight.pitch > 0) {
+                    const settling = (pitchRate > 0.001)
+                        ? (0.08 + 0.15 * flight.pitch)
+                        : (0.5 + 0.3 * flight.pitch);
+                    flight.pitch = Math.max(0, flight.pitch - settling * dt);
                 }
             } else {
                 const lean = Math.atan2(Math.sin(flight.roll), Math.cos(flight.roll));
@@ -1119,10 +1452,7 @@
                 yawRate += Math.min(0.6, 2.5 * 9.8 *
                     Math.tan(THREE.MathUtils.clamp(lean, -1.2, 1.2)) / Math.max(25, speed));
 
-                // ---- turn assist: automatic back-pressure ----
-                // holding height in a bank needs extra lift (load factor
-                // 1/cos(bank)); apply it as gentle auto nose-up so a banked
-                // turn just works, like GeoFS
+                // turn assist: automatic back-pressure in banks
                 const loadFactor = 1 / Math.max(0.3, Math.cos(lean));
                 if (!stalled) pitchRate += (loadFactor - 1) * 0.35;
 
@@ -1136,10 +1466,15 @@
                     const over = Math.abs(effAoa) - AC.alphaStall;
                     if (Math.abs(elevWorld) < 0.5) pitchRate -= over * 0.25;
                     rollRate += -Math.sin(lean) * 0.3;
+                    // guaranteed recovery: the nose is drawn toward the flight
+                    // path (AoA unwinds, the wing starts flying again), and
+                    // the elevator gets extra authority through the stall
+                    flight.pitch -= aoa * Math.min(1, dt * 1.2);
+                    pitchRate += defl.elev * 0.9 * q;
                 }
             }
 
-            // elevator: Up always means up (flips when inverted) — EXCEPT in a
+            // elevator: Up always means up (flips when inverted) — except in a
             // stall, where raw body control keeps recovery predictable
             const elevCmd = stalled ? elevWorld : elevWorld * Math.cos(flight.roll);
 
@@ -1162,62 +1497,698 @@
                 const hs = Math.hypot(flight.vel.x, flight.vel.z);
                 if (hs > 0.01) {
                     const dec = Math.min(hs, (flight.throttle < 0.02 ? 0.6 : 0.06) * dt
-                        + (held('KeyG') ? 2.5 * dt : 0)); // wheel brakes (hold G)
+                        + (held('KeyG') || held('Space') ? 2.5 * dt : 0)); // wheel brakes
                     flight.vel.x -= (flight.vel.x / hs) * dec;
                     flight.vel.z -= (flight.vel.z / hs) * dec;
                 }
             }
             flight.pos.addScaledVector(flight.vel, dt);
-            if (flight.pos.y < groundY) {
-                flight.pos.y = groundY;
-                flight.vel.y = Math.max(0, flight.vel.y);
+            // solid ground: clamp at the attitude-aware contact point; a hard
+            // impact BOUNCES instead of phasing through
+            if (flight.pos.y + bottom < gY) {
+                const impact = flight.vel.y;
+                flight.pos.y = gY - bottom;
+                if (impact < -4) {
+                    flight.vel.y = -impact * 0.32;  // bounce
+                    flight.vel.x *= 0.85;           // scrub off speed
+                    flight.vel.z *= 0.85;
+                    // nose kicks up from the hit, wings level a little
+                    flight.pitch = Math.max(flight.pitch, Math.min(0.2, -impact * 0.015));
+                    const lean0 = Math.atan2(Math.sin(flight.roll), Math.cos(flight.roll));
+                    flight.roll -= lean0 * 0.4;
+                } else {
+                    flight.vel.y = Math.max(0, flight.vel.y); // soft touchdown
+                }
             }
             aircraft.position.copy(flight.pos);
 
             // drive the model's real control surfaces + fans:
             // opposite ailerons for roll, both elevators for pitch, rudder for yaw
+            // the model's mirrored hinge rigs already deflect in opposite
+            // world directions for the same local angle, so both get the
+            // same sign — one aileron up, one down, per physics
             setSurface('aileron_left', AILERON_SIGN * defl.ail);
-            setSurface('aileron_right', AILERON_SIGN * -defl.ail);
+            setSurface('aileron_right', AILERON_SIGN * AC.ailRight * defl.ail);
             setSurface('elevator_left', ELEVATOR_SIGN * -defl.elev);
             setSurface('elevator_right', ELEVATOR_SIGN * -defl.elev);
-            setSurface('rudder', RUDDER_SIGN * defl.rud);
+            setSurface('rudder', RUDDER_SIGN * AC.rudSign * defl.rud);
             if (fanAction) {
                 fanAction.timeScale = (reversing ? -1 : 1) * (0.15 + flight.throttle * 2.4);
             }
 
             // upright chase camera: follows only the plane's HEADING, so it
-            // never flips through loops or rolls; the free-look angles spin
-            // the camera around the plane on top of that
+            // never flips through loops or rolls
             const lookSpin = new THREE.Euler(lookPitch, lookYaw, 0, 'YXZ');
             const camOffset = new THREE.Vector3(0, 0.26, 1).normalize().multiplyScalar(camDist)
                 .applyEuler(new THREE.Euler(0, flight.yaw, 0))
                 .applyEuler(lookSpin);
             const desired = flight.pos.clone().add(camOffset);
             camera.position.lerp(desired, Math.min(1, dt * 1.2)); // slow, gentle chase
+            camera.up.set(0, 1, 0);
             camera.lookAt(flight.pos.x, flight.pos.y + 4, flight.pos.z);
 
             const targetFov = 60 + flight.speed * 0.06;
             camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 0.8); // calm FOV
             camera.updateProjectionMatrix();
 
-            // HUD
-            const bars = '#'.repeat(Math.round(flight.throttle * 20)).padEnd(20, '-');
-            hud.textContent =
-                `Throttle  ${bars} ${(flight.throttle * 100).toFixed(0).padStart(3)}%\n` +
-                `Speed     ${(flight.speed * 3.6).toFixed(0).padStart(3)} km/h\n` +
-                `Altitude  ${Math.max(0, flight.pos.y - groundY).toFixed(0).padStart(4)} m\n` +
-                `AoA       ${(effAoa * 57.3).toFixed(1)} deg${stalled ? '   << STALL >>' : ''}\n` +
-                `Flaps     ${flapIndex === 0 ? 'UP' : flapIndex + '/4  ' + (flapPos * 57.3).toFixed(0) + ' deg'}   Vr ${Math.round(vRotate * 3.6)} km/h\n` +
-                (onGround && elevWorld > 0 && speed < vRotate ? '** TOO SLOW FOR TAKEOFF **\n' : '') +
-                `Airbrake  ${airbrakeOn ? 'ON' : 'OFF'}   R: reverse   G: brakes\n` +
-                `W/S: throttle   A/D: roll   Q/E: yaw   Arrows: pitch (inv)   F: flaps   B: airbrake`;
+            // instrument panel / telemetry
+            const hdgDeg = ((-flight.yaw * 57.29578) % 360 + 360) % 360;
+            updateInstruments({
+                speedKmh: speed * 3.6,
+                vRotateKmh: vRotate * 3.6,
+                alt: Math.max(0, flight.pos.y - gY),
+                vs: flight.vel.y,
+                aoaDeg: effAoa * 57.3,
+                hdgDeg,
+                throttle: flight.throttle,
+                flapPos,
+                stalled,
+                tooSlow: onGround && elevWorld > 0 && speed < vRotate,
+                airbrakeOn,
+                reversing,
+                thrustN,
+                liftN: qDyn * CL,
+                dragN: qDyn * CD,
+                weightN: AC.mass * 9.81,
+                cl: CL,
+                cd: CD,
+                brakes: (held('KeyG') || held('Space')) && onGround
+            });
+        }
+
+        // ---------- plane switch (T key): passenger <-> jet, no tabs ----------
+        let currentPlane = 'passenger';
+        let passengerGroup = null, passengerModel = null, passengerClip = null;
+        const AC_PROFILES = {
+            passenger: { mass: 40000, wingArea: 120, thrustMax: 100000, CLalpha: 6.5, CLmax: 1.7, alphaStall: 0.26, CD0: 0.06, CDk: 0.05, ailRight: 1, rudSign: 1, agile: 1.0 },
+            // the jet has its own simple model and its own rig; nothing to swap in here
+            jet: {}
+        };
+        const jetGLB = {
+            ready: false, requested: false, group: null, rig: null,
+            contacts: [], flame: null
+        };
+        const JET_SRC = window.EMBEDDED_JET || 'jet.glb';
+        const JET_YAW = Math.PI / 2; // model's nose points +X
+
+        // plane tabs: click to fly the passenger plane or the jet
+        const tabs = document.createElement('div');
+        tabs.style.cssText = 'position:fixed;top:12px;right:14px;display:none;gap:8px;z-index:900;';
+        const tabBtns = {};
+        for (const [id, label] of [['passenger', 'PASSENGER PLANE'], ['jet', 'JET PLANE']]) {
+            const b = document.createElement('button');
+            b.textContent = label;
+            b.style.cssText = 'padding:9px 16px;font:700 12px monospace;letter-spacing:2px;cursor:pointer;' +
+                'border-radius:8px;border:2px solid #1d5c3a;background:#04120a;color:#39ff88;' +
+                'box-shadow:0 0 14px rgba(57,255,136,.2);transition:all .15s;';
+            b.onclick = () => {
+                if (id === currentPlane) {
+                    if (id === 'passenger') JF.pending = false; // changed their mind while loading
+                    return;
+                }
+                togglePlane();
+                b.blur();
+            };
+            tabs.appendChild(b);
+            tabBtns[id] = b;
+        }
+        document.body.appendChild(tabs);
+
+        function refreshTabs() {
+            for (const id of ['passenger', 'jet']) {
+                const on = currentPlane === id;
+                tabBtns[id].style.borderColor = on ? '#39ff88' : '#1d5c3a';
+                tabBtns[id].style.boxShadow = on ? '0 0 20px rgba(57,255,136,.5)' : 'none';
+            }
+        }
+
+        // ---------- JET: simple fun flight model (own state, own controls) ----------
+        // Heading and pitch live in a roll-free quaternion (q0); bank and barrel
+        // roll are applied on top about the nose axis. A turn rotates q0 about
+        // world-up in proportion to the bank, so turns are smooth at any angle
+        // and keep their height. Light physics only: throttle spool, drag,
+        // climb/dive energy exchange and a heavy nose at low speed.
+        const JET_VR = 62;    // m/s rotate speed (~223 km/h)
+        const JET_VMAX = 320; // m/s level top speed (~1150 km/h)
+        const JET_CAM = new THREE.Vector3(0, 0.55, 1); // chase offset: above + behind
+        const JF = {
+            q0: new THREE.Quaternion(),
+            bank: 0, freeRoll: 0,          // rad, + = right
+            speed: 0,
+            vel: new THREE.Vector3(),
+            onGround: true, airTime: 1,
+            heading: 0, groundPitch: 0,
+            tooSlow: false, pending: false,
+            sTurn: 0, sRoll: 0, sPitch: 0, // eased surface commands
+            camQ: new THREE.Quaternion(),  // the camera's smoothed attitude
+            flapIdx: 0, flapT: 0,          // flaps: notch 0..4, deployment 0..1
+            airbrakeOn: false, airbrakeT: 0,
+            gearUp: false, gearT: 0,       // 0 = down, 1 = retracted
+            canopyOpen: false, canopyT: 0,
+            susp: 0, sit: 0,               // oleo compression (model units); body drop (m)
+            wheelAngle: 0, wheelVel: 0, fanAngle: 0
+        };
+        const PETALS = Array.from({ length: 16 }, (_, i) => 'petal' + String(i).padStart(2, '0'));
+        const JET_BELLY = 0.825; // belly height above the ground, model units (measured)
+        const AX_UP = new THREE.Vector3(0, 1, 0);
+        const AX_RIGHT = new THREE.Vector3(1, 0, 0);
+        const AX_ROLL = new THREE.Vector3(0, 0, 1);
+        const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+        const _e1 = new THREE.Euler();
+        const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
+
+        // jet HUD: speed, altitude and throttle (no dials); controls sit top-left
+        const jetHud = document.createElement('div');
+        jetHud.style.cssText = 'position:fixed;top:62px;left:50%;transform:translateX(-50%);' +
+            'display:none;gap:30px;padding:9px 26px 13px;border-radius:12px;' +
+            'background:rgba(16,10,2,0.74);border:1px solid #7a5a1e;' +
+            'box-shadow:0 0 18px rgba(255,176,32,.15);z-index:900;pointer-events:none;';
+        const jhCell = (label) => {
+            const c = document.createElement('div');
+            c.style.cssText = 'text-align:center;min-width:88px;color:#ffb020;font-family:Consolas,monospace;';
+            const v = document.createElement('div');
+            v.style.cssText = 'font:700 24px/1.15 Consolas,monospace;letter-spacing:1px;';
+            const l = document.createElement('div');
+            l.style.cssText = 'font:600 10px Consolas,monospace;letter-spacing:2px;color:#a8741e;';
+            l.textContent = label;
+            c.appendChild(v);
+            c.appendChild(l);
+            jetHud.appendChild(c);
+            return v;
+        };
+        const jhSpd = jhCell('SPEED KM/H');
+        const jhAlt = jhCell('ALTITUDE M');
+        const jhThr = jhCell('THROTTLE');
+        const jhBar = document.createElement('div');
+        jhBar.style.cssText = 'position:absolute;left:16px;right:16px;bottom:5px;height:3px;' +
+            'border-radius:2px;background:#2a1c08;overflow:hidden;';
+        const jhFill = document.createElement('div');
+        jhFill.style.cssText = 'height:100%;width:0%;background:#ffb020;border-radius:2px;';
+        jhBar.appendChild(jhFill);
+        jetHud.appendChild(jhBar);
+        document.body.appendChild(jetHud);
+        // one line under the readout for things that take time to move
+        const jetStat = document.createElement('div');
+        jetStat.style.cssText = 'position:fixed;top:130px;left:50%;transform:translateX(-50%);' +
+            'display:none;color:#c98a1e;font:600 12px Consolas,monospace;letter-spacing:1px;white-space:pre;' +
+            'text-shadow:0 0 8px rgba(0,0,0,.9);background:rgba(16,10,2,.72);padding:2px 12px;border-radius:6px;' +
+            'z-index:900;pointer-events:none;';
+        document.body.appendChild(jetStat);
+
+        // ---- jet rig: every moving part, read from the model's own animation ----
+        // The control tracks all start from neutral, so each joint's hinge axis
+        // and full travel come from its largest keyed deflection. The one-shot
+        // clips (gear, canopy, airbrakes) are scrubbed by time instead of
+        // replayed, so they can be held open or run either way.
+        function buildJetRig(model, gltf) {
+            const clean = (n) => THREE.PropertyBinding.sanitizeNodeName(n); // three.js strips '.' from names
+            const byName = {};
+            model.traverse((o) => { byName[o.name] = o; });
+            const rig = { hinge: {}, state: {}, strut: [], mixer: new THREE.AnimationMixer(model) };
+            const ONE_SHOT = { gear_retract: 'gear', canopy_open_close: 'canopy', air_brakes: 'airbrake' };
+
+            // one rotation track: hinge axis, full travel, when it first peaks, where it ends
+            const analyse = (track) => {
+                const t = track.times, v = track.values, n = t.length;
+                const q0 = new THREE.Quaternion(v[0], v[1], v[2], v[3]);
+                const rel = new THREE.Quaternion(), qk = new THREE.Quaternion();
+                const angleAt = (i) => {
+                    rel.copy(q0).invert().multiply(qk.set(v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]));
+                    if (rel.w < 0) rel.set(-rel.x, -rel.y, -rel.z, -rel.w);
+                    return 2 * Math.acos(Math.min(1, rel.w));
+                };
+                const axis = new THREE.Vector3(1, 0, 0);
+                let max = 0, firstPeak = t[n - 1], end = 0;
+                for (let i = 1; i < n; i++) {
+                    const a = angleAt(i);
+                    if (a > max + 1e-4) {
+                        max = a;
+                        axis.set(rel.x, rel.y, rel.z).normalize();
+                    }
+                    end = a;
+                }
+                for (let i = 1; i < n; i++) {
+                    if (angleAt(i) >= max - 0.0087) { firstPeak = t[i]; break; }
+                }
+                return { axis, max, firstPeak, end };
+            };
+
+            for (const anim of gltf.animations) {
+                const state = ONE_SHOT[anim.name];
+                if (state) {
+                    // hold where every part has reached its peak, or at the end
+                    // if the mechanism stays out (gear) rather than closing again
+                    let hold = 0, staysOut = false;
+                    for (const track of anim.tracks) {
+                        const a = analyse(track);
+                        hold = Math.max(hold, a.firstPeak);
+                        if (a.end > 0.01) staysOut = true;
+                    }
+                    const action = rig.mixer.clipAction(anim);
+                    action.play();
+                    action.paused = true;
+                    rig.state[state] = { action, hold: staysOut ? anim.duration : hold };
+                    continue;
+                }
+                for (const track of anim.tracks) {
+                    const m = track.name.match(/^(.+)\.quaternion$/);
+                    if (!m) continue;
+                    const node = byName[clean(m[1])];
+                    if (!node) continue;
+                    rig.hinge[clean(m[1])] = Object.assign({ node, base: node.quaternion.clone() }, analyse(track));
+                }
+            }
+            for (const n of ['strut.N', 'strut.L', 'strut.R']) {
+                const node = byName[clean(n)];
+                if (node) rig.strut.push({ node, y: node.position.y });
+            }
+            console.log('jet rig:', Object.keys(rig.hinge).length, 'moving joints; clips:',
+                Object.keys(rig.state).map((k) => k + ' (hold ' + rig.state[k].hold.toFixed(1) + 's)').join(', '));
+            return rig;
+        }
+
+        // cmd -1..1 = fraction of the joint's full travel
+        function setHinge(rig, name, cmd) {
+            const h = rig.hinge[THREE.PropertyBinding.sanitizeNodeName(name)];
+            if (!h || h.max < 1e-4) return;
+            h.node.quaternion.copy(h.base)
+                .multiply(_q1.setFromAxisAngle(h.axis, THREE.MathUtils.clamp(cmd, -1, 1) * h.max));
+        }
+
+        // a plain angle in radians, for parts that keep turning (wheels, fan)
+        function spinHinge(rig, name, angle) {
+            const h = rig.hinge[THREE.PropertyBinding.sanitizeNodeName(name)];
+            if (!h) return;
+            h.node.quaternion.copy(h.base).multiply(_q1.setFromAxisAngle(h.axis, angle));
+        }
+
+        // one-shot mechanisms: 0 = stowed, 1 = fully deployed
+        function scrub(rig, name, t) {
+            const s = rig.state[name];
+            if (s) s.action.time = t * s.hold;
+        }
+
+        function refitAircraftBox() {
+            // measure the LOCAL box: level attitude, so the half-extents are the
+            // aircraft's own no matter how it was last rotated
+            const saveQ = aircraft.quaternion.clone();
+            aircraft.quaternion.identity();
+            aircraft.updateMatrixWorld(true);
+            const bb = new THREE.Box3().setFromObject(aircraft);
+            aircraft.quaternion.copy(saveQ);
+            AC.scale = aircraft.scale.x;
+            AC.boxCenter = bb.getCenter(new THREE.Vector3()).sub(aircraft.position).divideScalar(AC.scale);
+            AC.half = bb.getSize(new THREE.Vector3()).multiplyScalar(0.5 / AC.scale);
+        }
+
+        // afterburner flame: additive cones on the nozzle (the model's nose is
+        // +X, so the exhaust points -X); each cone is based at its origin so
+        // scaling keeps it seated on the nozzle
+        function addJetFlame(model, nozzleWorld) {
+            model.updateMatrixWorld(true);
+            const grp = new THREE.Group();
+            grp.position.copy(model.worldToLocal(nozzleWorld.clone()));
+            grp.rotation.z = Math.PI / 2;
+            const cone = (r, color, opacity) => {
+                const g = new THREE.ConeGeometry(r, 1, 18, 1, true);
+                g.translate(0, 0.5, 0);
+                grp.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+                    color, transparent: true, opacity, depthWrite: false,
+                    blending: THREE.AdditiveBlending, side: THREE.DoubleSide
+                })));
+                return grp.children[grp.children.length - 1];
+            };
+            const outer = cone(0.5, 0xff8a3c, 0.55);
+            const inner = cone(0.27, 0xa9d7ff, 0.8);
+            grp.visible = false;
+            model.add(grp);
+            return { grp, outer, inner };
+        }
+
+        function ensureJetGLB() {
+            if (jetGLB.requested) return;
+            jetGLB.requested = true;
+            new GLTFLoader().load(JET_SRC, (gltf) => {
+                try {
+                    const model = gltf.scene;
+                    model.rotation.y = JET_YAW;
+                    const wrap = new THREE.Group();
+                    wrap.add(model);
+                    wrap.updateMatrixWorld(true);
+                    const size = new THREE.Box3().setFromObject(wrap).getSize(new THREE.Vector3());
+                    const s = 15 / Math.max(0.001, size.z); // 15 m nose to tail
+                    wrap.scale.setScalar(s);
+                    wrap.updateMatrixWorld(true);
+                    // centre the model on its wrapper and put the wheels at y = 0
+                    const fitted = new THREE.Box3().setFromObject(wrap);
+                    const c = fitted.getCenter(new THREE.Vector3());
+                    model.position.x -= c.x / s;
+                    model.position.z -= c.z / s;
+                    model.position.y -= fitted.min.y / s;
+                    wrap.updateMatrixWorld(true);
+                    model.traverse((o) => {
+                        if (o.isMesh && !o.geometry.attributes.normal) {
+                            o.geometry.computeVertexNormals();
+                        }
+                    });
+                    jetGLB.rig = buildJetRig(model, gltf);
+
+                    // ground contact points in wrapper space: the three wheels
+                    // (lowest points of the model, so y = 0) and the tail
+                    const find = (re) => {
+                        const out = [];
+                        model.traverse((o) => { if (re.test(o.name)) out.push(o); });
+                        return out;
+                    };
+                    jetGLB.contacts = [];
+                    for (const n of find(/^wheel/)) {
+                        const p = wrap.worldToLocal(n.getWorldPosition(new THREE.Vector3()));
+                        jetGLB.contacts.push(new THREE.Vector3(p.x, 0, p.z));
+                    }
+                    const petals = find(/^petal/);
+                    if (petals.length) {
+                        const mid = new THREE.Vector3();
+                        for (const p of petals) mid.add(p.getWorldPosition(new THREE.Vector3()));
+                        mid.multiplyScalar(1 / petals.length);
+                        jetGLB.flame = addJetFlame(model, mid);
+                        const t = wrap.worldToLocal(mid.clone());
+                        jetGLB.contacts.push(new THREE.Vector3(0, t.y - 0.62 * s, t.z));
+                    }
+
+                    jetGLB.group = wrap;
+                    jetGLB.ready = true;
+                    if (!MISSION.gates.length) buildGates(); // the gate circuit lives in the world from now on
+                    if (JF.pending) { // the player is already waiting on the JET tab
+                        JF.pending = false;
+                        togglePlane();
+                    }
+                } catch (e) {
+                    console.error(e);
+                    showLoadError(e);
+                }
+            }, undefined, (err) => {
+                console.error('jet.glb failed to load', err);
+            });
+        }
+
+        // ---------- jet mission: fly the gate circuit against the clock ----------
+        const MISSION = { gates: [], index: 0, t: 0, running: false, done: false, final: 0, best: 0 };
+        try { MISSION.best = Number(localStorage.getItem('jet-gate-best')) || 0; } catch (e) { /* storage unavailable */ }
+        const fmtT = (t) => Math.floor(t / 60) + ':' + (t % 60).toFixed(1).padStart(4, '0');
+        const smallLine = (top, color) => {
+            const el = document.createElement('div');
+            el.style.cssText = `position:fixed;top:${top}px;left:50%;transform:translateX(-50%);display:none;color:${color};` +
+                'font:600 12px Consolas,monospace;letter-spacing:1px;white-space:pre;text-shadow:0 0 8px rgba(0,0,0,.9);' +
+                'background:rgba(16,10,2,.72);padding:2px 12px;border-radius:6px;z-index:900;pointer-events:none;';
+            document.body.appendChild(el);
+            return el;
+        };
+        const jetInfo = smallLine(152, '#c98a1e');
+        const jetMission = smallLine(174, '#ffd27a');
+        const gateMark = document.createElement('div');
+        gateMark.style.cssText = 'position:fixed;display:none;z-index:899;pointer-events:none;text-align:center;' +
+            'color:#ffb020;font:700 13px Consolas,monospace;text-shadow:0 0 6px rgba(0,0,0,.9);transform:translate(-50%,-50%);';
+        document.body.appendChild(gateMark);
+
+        // twelve gates: straight down the runway, a climbing right-hand circuit, back to the field
+        function buildGates() {
+            const pts = [[0, 120, -1500], [0, 220, -3200], [350, 320, -4900], [1500, 380, -6100], [3300, 400, -6300],
+                [4800, 360, -5400], [5600, 300, -3900], [5700, 260, -2200], [5000, 220, -800], [3600, 180, -200],
+                [2000, 160, -300], [700, 140, -500]];
+            const matDone = new THREE.MeshStandardMaterial({ color: 0x1f4a30, emissive: 0x0c2a18, roughness: 0.5 });
+            const matWait = new THREE.MeshStandardMaterial({ color: 0x24384a, emissive: 0x10263a, roughness: 0.5 });
+            const matLive = new THREE.MeshStandardMaterial({ color: 0x8a5a10, emissive: 0xffa020, emissiveIntensity: 1.6, roughness: 0.4 });
+            const geo = new THREE.TorusGeometry(55, 2.4, 10, 48);
+            pts.forEach((p, i) => {
+                const mesh = new THREE.Mesh(geo, matWait);
+                mesh.position.set(p[0], p[1], p[2]);
+                const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+                mesh.lookAt((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2); // square to the course
+                scene.add(mesh);
+                MISSION.gates.push({ mesh, matDone, matWait, matLive });
+            });
+        }
+
+        // put the jet back on the runway threshold and restart the run
+        function resetJet(heading) {
+            JF.fm = FlightModel.create('hornet', { heading: heading || 0 });
+            JF.fm.throttle = flight.throttle;
+            JF.camQ.set(JF.fm.q.x, JF.fm.q.y, JF.fm.q.z, JF.fm.q.w);
+            JF.flapIdx = 0; JF.gearUp = false; JF.canopyOpen = false; JF.airbrakeOn = false;
+            Object.assign(MISSION, { index: 0, t: 0, running: false, done: false });
+        }
+
+        function updateJetFlight(dt) {
+            const held = (c) => (keys.has(c) ? 1 : 0);
+            const fm = JF.fm, rig = jetGLB.rig;
+
+            // ---- generic flight-sim controls: arrows pitch and roll, A/D rudder ----
+            fm.throttle = THREE.MathUtils.clamp(fm.throttle +
+                (held('KeyW') + held('PageUp') - held('KeyS') - held('PageDown')) * dt * 0.35, 0, 1);
+            const c = {
+                pitch: held('ArrowDown') - held('ArrowUp'),    // Down = pull, nose up. Up = nose down
+                roll: held('ArrowRight') - held('ArrowLeft'),  // + = roll right
+                yaw: held('KeyA') - held('KeyD')               // + = yaw left; steers the nose wheel on the ground
+            };
+            fm.flapIdx = JF.flapIdx;
+            fm.gearUp = JF.gearUp;
+            fm.brakeOn = held('Space');
+            FlightModel.step(fm, c, dt);
+            const o = fm.out; // this step's readouts
+
+            // ---- place the model: its origin is at the wheels, 2.3 m under the reference point ----
+            const onWheels = fm.onGround && fm.gear < 0.5;
+            JF.susp += ((onWheels ? 0.05 : 0) - JF.susp) * Math.min(1, dt * 5); // oleos take the weight
+            flight.pos.set(fm.pos.x, fm.pos.y - fm.a.gearHeight - JF.susp * AC.scale, fm.pos.z);
+            flight.vel.set(fm.vel.x, fm.vel.y, fm.vel.z);
+            flight.speed = o.speed;
+            aircraft.quaternion.set(fm.q.x, fm.q.y, fm.q.z, fm.q.w);
+            aircraft.position.copy(flight.pos);
+
+            // ---- the model's own rig: everything that can move, moves ----
+            const ease = (cur, target, seconds) => cur + THREE.MathUtils.clamp(target - cur, -dt / seconds, dt / seconds);
+            JF.canopyT = ease(JF.canopyT, JF.canopyOpen ? 1 : 0, 1.9);
+            JF.airbrakeT = ease(JF.airbrakeT, JF.airbrakeOn ? 1 : 0, 1.2);
+            JF.sTurn += (c.yaw - JF.sTurn) * Math.min(1, dt * 10);
+            JF.sRoll += (c.roll - JF.sRoll) * Math.min(1, dt * 10);
+            JF.sPitch += (c.pitch - JF.sPitch) * Math.min(1, dt * 10);
+            if (rig && aircraft === jetGLB.group) {
+                // Directions were checked against the skinned geometry: a positive
+                // joint angle raises the LEFT aileron, lowers the right one, raises
+                // both tailplanes, swings both rudders and the nose wheel LEFT.
+                const ail = THREE.MathUtils.clamp(JF.sRoll + JF.sTurn * 0.3, -1, 1); // + = roll right
+                setHinge(rig, 'aileron.L', -ail);
+                setHinge(rig, 'aileron.R', -ail);
+                setHinge(rig, 'tailplane.L', JF.sPitch); // pull: trailing edges up
+                setHinge(rig, 'tailplane.R', JF.sPitch);
+                setHinge(rig, 'rudder.L', JF.sTurn * 0.9);
+                setHinge(rig, 'rudder.R', JF.sTurn * 0.9);
+                setHinge(rig, 'pedal.L', JF.sTurn);
+                setHinge(rig, 'pedal.R', JF.sTurn);
+                setHinge(rig, 'steer', fm.onGround ? JF.sTurn * 0.6 : 0);
+                setHinge(rig, 'flap.L', fm.flaps);
+                setHinge(rig, 'flap.R', fm.flaps);
+                setHinge(rig, 'lef.L', fm.flaps);
+                setHinge(rig, 'lef.R', fm.flaps);
+                setHinge(rig, 'throttle', fm.throttle);
+                for (const p of PETALS) setHinge(rig, p, fm.throttle);
+                const stick = rig.hinge.stick;
+                if (stick && stick.max > 1e-4) { // right for a right roll, back for a pull
+                    stick.node.quaternion.copy(stick.base)
+                        .multiply(_q1.setFromAxisAngle(AX_RIGHT, ail * stick.max))
+                        .multiply(_q1.setFromAxisAngle(AX_ROLL, JF.sPitch * stick.max));
+                }
+                const spin = fm.onGround ? o.speed / (0.4 * AC.scale) : 0;
+                JF.wheelVel += (spin - JF.wheelVel) * Math.min(1, dt * (fm.onGround ? 25 : 0.6));
+                JF.wheelAngle += JF.wheelVel * dt;
+                spinHinge(rig, 'wheel.N', JF.wheelAngle * 1.4);
+                spinHinge(rig, 'wheel.L', JF.wheelAngle);
+                spinHinge(rig, 'wheel.R', JF.wheelAngle);
+                JF.fanAngle += dt * (3 + fm.throttle * 50);
+                spinHinge(rig, 'fan', JF.fanAngle);
+                scrub(rig, 'gear', fm.gear);
+                scrub(rig, 'canopy', JF.canopyT);
+                scrub(rig, 'airbrake', JF.airbrakeT);
+                for (const s of rig.strut) s.node.position.y = s.y + JF.susp;
+                rig.mixer.update(0);
+            }
+            if (jetGLB.flame) {
+                const lit = fm.throttle > 0.06 && !fm.crashed;
+                jetGLB.flame.grp.visible = lit;
+                if (lit) {
+                    const len = (o.ab ? 1.15 : 0.8) * (0.4 + 2.2 * Math.pow(fm.throttle, 1.4));
+                    jetGLB.flame.outer.scale.set(1, len, 1);
+                    jetGLB.flame.inner.scale.set(1, len * 0.7, 1);
+                }
+            }
+
+            // ---- camera: rides behind the jet and rolls with it ----
+            JF.camQ.slerp(aircraft.quaternion, Math.min(1, dt * 8));
+            const camUp = _v2.set(0, 1, 0).applyQuaternion(JF.camQ);
+            camera.position.copy(_v3.copy(JET_CAM).multiplyScalar(camDist)
+                .applyQuaternion(JF.camQ)
+                .applyEuler(_e1.set(lookPitch, lookYaw, 0, 'YXZ'))
+                .add(flight.pos));
+            camera.up.copy(camUp);
+            camera.lookAt(_v3.copy(camUp).multiplyScalar(1.4).add(flight.pos));
+            const tFov = 60 + 12 * Math.min(1, o.ias / 320); // speed widens the view
+            camera.fov += (tFov - camera.fov) * Math.min(1, dt * 2);
+            camera.updateProjectionMatrix();
+
+            // ---- mission: clock starts at lift-off ----
+            if (!MISSION.running && !MISSION.done && !fm.onGround && !fm.crashed) MISSION.running = true;
+            if (MISSION.running && !MISSION.done && !fm.crashed) {
+                MISSION.t += dt;
+                const g = MISSION.gates[MISSION.index];
+                const p = g.mesh.position;
+                if (Math.hypot(p.x - fm.pos.x, p.y - fm.pos.y, p.z - fm.pos.z) < 55) {
+                    g.mesh.material = g.matDone;
+                    MISSION.index++;
+                    if (MISSION.index >= MISSION.gates.length) {
+                        MISSION.done = true;
+                        MISSION.final = MISSION.t;
+                        if (!MISSION.best || MISSION.final < MISSION.best) {
+                            MISSION.best = MISSION.final;
+                            try { localStorage.setItem('jet-gate-best', String(MISSION.best)); } catch (e) { /* ignore */ }
+                        }
+                    }
+                }
+            }
+            MISSION.gates.forEach((g, i) => { if (g.mesh.material !== g.matDone) g.mesh.material = i === MISSION.index ? g.matLive : g.matWait; });
+
+            // ---- HUD ----
+            jhSpd.textContent = Math.round(o.ias * 3.6);
+            jhAlt.textContent = Math.round(o.alt);
+            jhThr.textContent = Math.round(fm.throttle * 100) + '%';
+            jhFill.style.width = (fm.throttle * 100).toFixed(0) + '%';
+            jetStat.textContent =
+                'GEAR ' + (fm.gear > 0.98 ? 'UP' : fm.gear > 0.02 ? 'MOVING' : 'DOWN') +
+                '    FLAPS ' + Math.round(fm.flaps * 34) + '°' +
+                (JF.airbrakeT > 0.02 ? '    AIRBRAKE ' + Math.round(JF.airbrakeT * 100) + '%' : '') +
+                (fm.brake > 0.02 && fm.onGround ? '    WHEEL BRAKES' : '') +
+                (JF.canopyT > 0.02 ? '    CANOPY OPEN' : '');
+            jetInfo.textContent = `G ${o.load.toFixed(1)}    AoA ${(o.alpha * 57.3).toFixed(0)}°    M ${o.mach.toFixed(2)}` +
+                (o.ab ? '    AFTERBURNER' : '') + (o.alpha > 0.36 && !fm.onGround ? '    AoA HIGH' : '');
+            jetMission.textContent = MISSION.done
+                ? `CIRCUIT COMPLETE  ${fmtT(MISSION.final)}    best ${fmtT(MISSION.best)}    R to fly again`
+                : `GATE ${Math.min(MISSION.index + 1, MISSION.gates.length)}/${MISSION.gates.length}    ${fmtT(MISSION.t)}` +
+                  (MISSION.running ? '' : '    clock starts at lift-off') + (MISSION.best ? `    best ${fmtT(MISSION.best)}` : '');
+
+            // on-screen marker for the next gate
+            const g = MISSION.gates[MISSION.index];
+            if (g) {
+                const v = _v3.copy(g.mesh.position).project(camera);
+                const w = stage.clientWidth, h = stage.clientHeight;
+                let x = (v.x + 1) / 2 * w, y = (1 - v.y) / 2 * h;
+                const behind = v.z > 1;
+                if (behind) { x = w - x; y = h - y; }
+                const off = behind || x < 30 || x > w - 30 || y < 216 || y > h - 40;
+                x = THREE.MathUtils.clamp(x, 30, w - 30);
+                y = THREE.MathUtils.clamp(y, 216, h - 40); // kept clear of the readout panel
+                const d = Math.hypot(g.mesh.position.x - fm.pos.x, g.mesh.position.y - fm.pos.y, g.mesh.position.z - fm.pos.z);
+                gateMark.style.display = 'block';
+                gateMark.style.left = x + 'px';
+                gateMark.style.top = y + 'px';
+                gateMark.textContent = (off ? '\u25B8' : '\u25C6') + '\n' + (d < 1000 ? Math.round(d) + ' m' : (d / 1000).toFixed(1) + ' km');
+            } else {
+                gateMark.style.display = 'none';
+            }
+
+            if (fm.crashed) {
+                warn.style.display = 'block';
+                warn.textContent = 'CRASHED: ' + fm.crashReason + '  \u2014  press R to restart';
+            } else if (fm.onGround && c.pitch > 0 && o.speed < 60) {
+                warn.style.display = 'block';
+                warn.textContent = 'TOO SLOW TO ROTATE';
+            } else {
+                warn.style.display = 'none';
+            }
+        }
+
+        function togglePlane() { // driven by the tab buttons
+            const toJet = currentPlane === 'passenger';
+            if (toJet && !jetGLB.ready) { // not loaded yet: load, then swap
+                JF.pending = true;
+                ensureJetGLB();
+                return;
+            }
+            // reset and stash the outgoing plane's deflected surfaces
+            for (const k of Object.keys(surfaces)) {
+                surfaces[k].node.quaternion.copy(surfaces[k].base);
+            }
+            scene.remove(aircraft);
+            if (toJet) {
+                currentPlane = 'jet';
+                scene.add(jetGLB.group);
+                aircraft = jetGLB.group;
+            } else {
+                // hand the jet's motion back to the airliner's flight state
+                const e = new THREE.Euler().setFromQuaternion(aircraft.quaternion, 'YXZ');
+                flight.pitch = e.x;
+                flight.yaw = e.y;
+                flight.roll = e.z;
+                flight.speed = JF.fm ? JF.fm.out.speed : 0;
+                if (JF.fm) flight.vel.set(JF.fm.vel.x, JF.fm.vel.y, JF.fm.vel.z);
+                currentPlane = 'passenger';
+                scene.add(passengerGroup);
+                aircraft = passengerGroup;
+                captureSurfaces(passengerModel, passengerClip);
+            }
+            aircraft.position.copy(flight.pos);
+            Object.assign(AC, AC_PROFILES[currentPlane]);
+            refitAircraftBox();
+            // re-seat on the runway if the swap happened while parked
+            const bottomLevel = AC.scale * (AC.boxCenter.y - AC.half.y);
+            const seatY = groundY - bottomLevel;
+            const parked = flight.pos.y < seatY + 3;
+            if (parked) {
+                flight.pos.y = seatY;
+                flight.pitch = 0;
+                flight.roll = 0;
+                if (flight.vel.y < 0) flight.vel.y = 0;
+            }
+            if (toJet) {
+                // pick up the motion where the other plane left it
+                resetJet(flight.yaw);
+                Object.assign(JF.fm.vel, { x: flight.vel.x, y: parked ? 0 : flight.vel.y, z: flight.vel.z });
+                Object.assign(JF.fm.pos, { x: flight.pos.x, y: flight.pos.y + JF.fm.a.gearHeight, z: flight.pos.z });
+                if (!parked) { // already airborne: match the airliner's attitude
+                    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(flight.pitch, flight.yaw, flight.roll, 'YXZ'));
+                    JF.fm.q = { x: q.x, y: q.y, z: q.z, w: q.w };
+                    JF.fm.onGround = false;
+                    JF.camQ.copy(q);
+                }
+                aircraft.quaternion.copy(JF.camQ);
+                aircraft.position.copy(flight.pos);
+            }
+            // presentation: green dials for the airliner, a clean readout for the jet
+            const jetActive = currentPlane === 'jet';
+            dash.style.display = jetActive ? 'none' : 'flex';
+            jetHud.style.display = jetActive ? 'flex' : 'none';
+            for (const el of [jetStat, jetInfo, jetMission]) el.style.display = jetActive ? 'block' : 'none';
+            if (!jetActive) gateMark.style.display = 'none';
+            for (const g of MISSION.gates) g.mesh.visible = jetActive;
+            camDist = jetActive ? 14 : 38;
+            hud.textContent = jetActive
+                ? 'UP / DOWN      nose down / nose up\nLEFT / RIGHT   roll\nA / D          rudder  (steers on the ground)\nW / S          throttle  (also PgUp / PgDn)\nF / Shift+F    flaps\nB airbrake   G gear   C canopy\nSPACE brakes   R restart run\n\nDrag mouse: look    Scroll: zoom\nH  hide this'
+                : 'UP / DOWN      nose down / nose up\nLEFT / RIGHT   roll\nA / D          rudder\nW / S          throttle\nF / Shift+F    flaps\nB airbrake   R reverse thrust\nSPACE or G   wheel brakes\n\nDrag mouse: look    Scroll: zoom\nH  hide this';
+            hud.style.color = jetActive ? '#ffb020' : '#39ff88';
+            hud.style.textShadow = jetActive ? '0 0 8px rgba(255,176,32,.45)' : '0 0 8px rgba(57,255,136,.45)';
+            hud.style.border = jetActive ? '1px solid #7a5a1e' : '1px solid #1d5c3a';
+            hud.style.background = jetActive ? 'rgba(16,10,2,.72)' : 'rgba(4,12,8,.72)';
+            warn.style.color = jetActive ? '#ffb020' : '#ff5544';
+            warn.style.textShadow = jetActive
+                ? '0 0 14px rgba(255,176,32,.8)'
+                : '0 0 14px rgba(255,60,40,.8)';
+            if (!jetActive) camera.up.set(0, 1, 0);
+            refreshTabs();
         }
 
         // ---------- Handle window resize ----------
         window.addEventListener('resize', () => {
-            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.aspect = stage.clientWidth / Math.max(1, stage.clientHeight);
             camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setSize(stage.clientWidth, Math.max(1, stage.clientHeight));
         });
 
         // ---------- Animation loop ----------
@@ -1227,6 +2198,18 @@
             const dt = Math.min(clock.getDelta(), 0.05);
             if (aircraftMixer) aircraftMixer.update(dt); // the fans clip
             updateFlight(dt);
+            for (const s of glareSprites) { // sun follows the camera across the sky
+                s.position.copy(camera.position).addScaledVector(_sunDir.copy(sun.position).normalize(), 12000);
+            }
+            const px = aircraft ? aircraft.position.x : 0;
+            const pz = aircraft ? aircraft.position.z : 0;
+            for (const c of clouds) {
+                c.position.x += 7 * dt;
+                if (c.position.x - px > 4500) c.position.x -= 9000;
+                if (c.position.x - px < -4500) c.position.x += 9000;
+                if (c.position.z - pz > 4500) c.position.z -= 9000;
+                if (c.position.z - pz < -4500) c.position.z += 9000;
+            }
             renderer.render(scene, camera);
         }
         animate();
