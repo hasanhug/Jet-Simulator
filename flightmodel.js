@@ -31,8 +31,44 @@
             thrustMil: 98000, thrustAB: 158000, abStart: 0.78,  // N total: 2 x F404 dry / with afterburner
             pitchRate: 0.6, rollRate: 3.9, yawRate: 0.22, rollQ: 14000,
             aoaMax: 0.44, gMax: 7.5, gMin: -3.0,            // 25 deg; +7.5 / -3 g
-            gearHeight: 2.3, bellyHeight: 1.51, rotateSpeed: 60, tailPitch: 0.21, // reference point when on wheels / on her belly
-            brakeDecel: 3.5, gearTime: 5, flapTime: 2.5, brakeTime: 1.2
+            gearHeight: 2.6, bellyHeight: 1.71, rotateSpeed: 60, tailPitch: 0.21, // reference point when on wheels / on her belly
+            brakeDecel: 3.5, gearTime: 5, flapTime: 2.5, brakeTime: 1.2, steerRate: 1.0
+        },
+
+        // Su-34 Fullback class, about 38 t loaded (2 x AL-31F, 62 m^2 wing)
+        flanker: {
+            mass: 38000, S: 62, incidence: 0.02, clAlpha: 4.2, clMax: 1.6, clFlap: 0.55,
+            alphaBreak: 0.28, alphaPeak: 0.45, cd0: 0.027, k: 0.10,
+            cdFlap: 0.04, cdGear: 0.025, cdBrake: 0.10,
+            thrustMil: 153000, thrustAB: 258000, abStart: 0.78,  // 2 x AL-31F-M1 dry / afterburner
+            pitchRate: 0.5, rollRate: 2.6, yawRate: 0.2, rollQ: 14000,
+            aoaMax: 0.44, gMax: 7.0, gMin: -3.0,
+            gearHeight: 2.6, bellyHeight: 2.28, rotateSpeed: 75, tailPitch: 0.24,
+            brakeDecel: 3.2, gearTime: 5, flapTime: 4, brakeTime: 2, steerRate: 0.8
+        },
+
+        // ATR 72-600 class twin turboprop, about 22 t (61 m^2 wing, 2 x 2,050 kW)
+        turboprop: {
+            mass: 22000, S: 61, incidence: 0.04, clAlpha: 5.4, clMax: 1.45, clFlap: 1.25,
+            alphaBreak: 0.22, alphaPeak: 0.30, cd0: 0.024, k: 0.034,
+            cdFlap: 0.07, cdGear: 0.028, cdBrake: 0.06,
+            thrustMil: 70000, propPower: 3300000, abStart: 1.01, reverse: true, mach0: 0.62, machRise: 14,
+            pitchRate: 0.16, rollRate: 0.5, yawRate: 0.1, rollQ: 6000,
+            aoaMax: 0.26, gMax: 2.5, gMin: -1.0,
+            gearHeight: 2.9, bellyHeight: 2.15, rotateSpeed: 58, tailPitch: 0.18,
+            brakeDecel: 2.2, gearTime: 7, flapTime: 7, brakeTime: 3, steerRate: 0.7
+        },
+
+        // A320 class narrow-body airliner, about 62 t (122.6 m^2 wing, 2 x 120 kN)
+        airliner: {
+            mass: 62000, S: 122.6, incidence: 0.035, clAlpha: 5.5, clMax: 1.45, clFlap: 1.3,
+            alphaBreak: 0.22, alphaPeak: 0.30, cd0: 0.022, k: 0.042,
+            cdFlap: 0.065, cdGear: 0.02, cdBrake: 0.07,
+            thrustMil: 240000, abStart: 1.01, reverse: true, mach0: 0.79, machRise: 12, // drag divergence near MMO
+            pitchRate: 0.12, rollRate: 0.35, yawRate: 0.06, rollQ: 8000,
+            aoaMax: 0.26, gMax: 2.5, gMin: -1.0,
+            gearHeight: 4.0, bellyHeight: 3.36, rotateSpeed: 74, tailPitch: 0.20,
+            brakeDecel: 2.5, gearTime: 7, flapTime: 7, brakeTime: 3, steerRate: 0.5
         }
     };
 
@@ -65,9 +101,11 @@
         if (x <= a.alphaPeak) return sgn * (lin + (a.clMax - lin) * Math.sin((x - a.alphaBreak) / (a.alphaPeak - a.alphaBreak) * Math.PI / 2));
         return sgn * a.clMax * Math.max(0.35, 1 - (x - a.alphaPeak) * 1.6); // post-stall
     }
-    // transonic drag rise, then a slow supersonic climb (area-ruled fuselage)
-    function machDrag(m) {
-        return m <= 0.86 ? 0 : 0.017 * Math.pow(Math.min(1, (m - 0.86) / 0.3), 1.5) + 0.004 * Math.max(0, m - 1.16);
+    // compressibility drag. Fighters are area-ruled and climb gently through Mach 1;
+    // airliners hit their drag-divergence Mach number and pay steeply beyond it.
+    function machDrag(a, m) {
+        if (a.mach0) return a.machRise * Math.pow(Math.max(0, m - a.mach0), 2);
+        return m <= 0.86 ? 0 : 0.014 * Math.pow(Math.min(1, (m - 0.86) / 0.3), 1.5) + 0.0035 * Math.max(0, m - 1.16);
     }
     // International Standard Atmosphere density ratio at altitude h (m)
     function sigma(h) {
@@ -81,9 +119,21 @@
             a, t: 0, crashed: false, crashReason: '', onGround: true, gearTouched: false,
             pos: { x: o.x || 0, y: a.gearHeight, z: o.z || 0 }, vel: { x: 0, y: 0, z: 0 },
             q: fromEuler(0, o.heading || 0, 0), rate: { p: 0, q: 0, r: 0 },
-            throttle: 0, flapIdx: 0, flaps: 0, gearUp: false, gear: 0, brakeOn: false, brake: 0,
+            throttle: 0, flapIdx: 0, flaps: 0, gearUp: false, gear: 0, brakeOn: false, brake: 0, reverseOn: false,
             out: {}
         };
+    }
+
+    // engine output in newtons at the current throttle
+    function thrustOf(s, a, thr, lapse, mach, V) {
+        if (a.reverse && s.reverseOn && s.onGround && thr > 0.03) {
+            return -0.45 * lapse * thr * a.thrustMil; // thrust reversers on the runway
+        }
+        if (a.propPower) { // propeller: plenty of pull standing still, then power-limited
+            return lapse * thr * Math.min(a.thrustMil, a.propPower / Math.max(15, V));
+        }
+        return lapse * (thr <= a.abStart ? a.thrustMil * thr / a.abStart
+            : a.thrustMil + (a.thrustAB - a.thrustMil) * (thr - a.abStart) / (1 - a.abStart));
     }
 
     // c: { pitch +1 = pull (nose up), roll +1 = right, yaw +1 = left }
@@ -111,15 +161,14 @@
         // airflow seen by the body: angle of attack and sideslip
         const uf = dot(v, fwd), alpha = Math.atan2(-dot(v, up), Math.max(1, uf)), beta = Math.atan2(dot(v, right), Math.max(1, uf));
         const CL = liftCoef(a, alpha + a.incidence) + a.clFlap * s.flaps;
-        const CD = a.cd0 + a.k * CL * CL + a.cdFlap * s.flaps + a.cdGear * s.gear + a.cdBrake * s.brake + machDrag(mach);
+        const CD = a.cd0 + a.k * CL * CL + a.cdFlap * s.flaps + a.cdGear * s.gear + a.cdBrake * s.brake + machDrag(a, mach);
         const L = qS * CL, D = qS * CD, load = L / W;
 
         // thrust: dry up to abStart, afterburner beyond. Lapses with altitude,
         // dips a little with subsonic Mach, then recovers with ram compression.
         const lapse = Math.pow(sig, 0.72) * (mach <= 0.5 ? 1 - 0.2 * mach : 0.9 + 0.25 * (mach - 0.5));
         const thr = s.throttle;
-        const T = lapse * (thr <= a.abStart ? a.thrustMil * thr / a.abStart
-            : a.thrustMil + (a.thrustAB - a.thrustMil) * (thr - a.abStart) / (1 - a.abStart));
+        const T = thrustOf(s, a, thr, lapse, mach, V);
 
         // ---- control laws: rate command, attitude hold, AoA and G limiters ----
         const auth = Math.min(1, qbar / (qbar + 5000) / 0.75);          // control power ~ dynamic pressure
@@ -128,13 +177,17 @@
         const bank = Math.atan2(-right.y, up.y);                         // + = right wing down
         const coord = path * Math.sin(bank);                             // turn coordination: turn with the flight path
         let qc = c.pitch * a.pitchRate * auth + coord * Math.sin(bank);
+        if (s.onGround && V * Math.sqrt(sig) < a.rotateSpeed) qc = Math.min(qc, 0); // too slow to rotate
         qc = Math.min(qc, path + (a.aoaMax - alpha) * 4);                // AoA limiter (pull)
         qc = Math.min(qc, path + (a.gMax - load) * perRad);              // structural G limiter
         qc = Math.max(qc, -path + (-a.aoaMax * 0.7 - alpha) * 4);        // negative side
         qc = Math.max(qc, -path + (a.gMin - load) * perRad);
         let pc = -c.roll * a.rollRate * Math.min(1, Math.sqrt(qbar / a.rollQ)); // roll right = -Z
-        let rc = -c.yaw * a.yawRate * auth - beta * 1.8 * Math.min(1, qbar / 3000) // rudder + weathervane
-            + coord * Math.cos(bank);
+        // yaw about body up: + is nose left. Rudder left yaws left; the weathervane
+        // term turns the nose into the sideslip; and the nose is yawed around with
+        // the turn (a right turn is a negative rotation about up).
+        let rc = c.yaw * a.yawRate * auth - beta * 1.8 * Math.min(1, qbar / 3000)
+            - coord * Math.cos(bank);
         const k = Math.min(1, h * 8);
         s.rate.p += (pc - s.rate.p) * k;
         s.rate.q += (qc - s.rate.q) * k;
@@ -187,7 +240,7 @@
                 v.x -= v.x / hs * dec; v.z -= v.z / hs * dec;
             }
             // parked on her gear: level along the runway, nose free to rise, never to dig in
-            const yaw = Math.atan2(-f2.x, -f2.z) + (c.yaw * 1.0 / (1 + hs / 10)) * Math.min(1, hs / 3) * h;
+            const yaw = Math.atan2(-f2.x, -f2.z) + (c.yaw * (a.steerRate || 1) / (1 + hs / 10)) * Math.min(1, hs / 3) * h;
             s.q = fromEuler(clamp(pitch, 0, a.tailPitch), yaw, bank * Math.max(0, 1 - 8 * h));
             s.rate.p *= Math.max(0, 1 - 8 * h); s.rate.q *= Math.max(0, 1 - 8 * h); s.rate.r *= Math.max(0, 1 - 8 * h);
         } else {
