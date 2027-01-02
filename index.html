@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Jet Simulator</title>
-    <meta name="claude:search" content="Jet Simulator is a browser flight game set at a city airport. Walk into any of four hangars and fly the aircraft inside: an F/A-18 Hornet, a Su-34, an ATR 72 turboprop or an A320 airliner, each fully rigged with realistic flight physics. The world has a procedural city, a 24-hour day and night cycle, weather, and a timed gate circuit to race.">
+    <meta name="claude:search" content="Jet Simulator is a browser flight game at a city airport. You arrive as a traveller on foot: walk into either of the two terminals, through the check-in hall and gate lounge, and out onto the apron, where four hangars face each other across the service apron. Each hangar holds one flyable aircraft: an F/A-18 Hornet, a Su-34, an ATR 72 turboprop and an A320 airliner, each fully rigged with realistic flight physics. The airport has a 3 km runway and sits beside a city with suburbs, under a 24-hour day and night cycle and weather, with a timed gate circuit to race.">
     <style>
         :root {
             --bg: #0b0f08; --fg: #eafff2; --amber: #ffb020; --amber-dim: #c98a1e; --panel: rgba(16, 10, 2, 0.78);
@@ -42,6 +42,9 @@
         #prompt { position: fixed; left: 50%; bottom: 12%; transform: translateX(-50%); display: none; z-index: 900; pointer-events: none;
             font: 700 15px Consolas, monospace; letter-spacing: 1px; color: var(--amber);
             background: var(--panel); padding: 10px 18px; border-radius: 10px; border: 1px solid rgba(190, 130, 30, 0.7); }
+        #notice { position: fixed; left: 50%; bottom: 5%; transform: translateX(-50%); display: none; z-index: 900; pointer-events: none;
+            font: 600 13px Consolas, monospace; color: var(--fg); text-align: center; max-width: 80vw;
+            background: var(--panel); padding: 9px 16px; border-radius: 10px; border: 1px solid rgba(190, 130, 30, 0.7); }
         #error { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1000; display: none;
             background: #b00020; color: #fff; padding: 10px 16px; border-radius: 6px; font: 600 13px monospace; max-width: 90vw; white-space: pre-wrap; }
         #loading { position: fixed; inset: 0; z-index: 950; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -59,6 +62,8 @@
     <script src="su34Model.js"></script>
     <script src="turbopropModel.js"></script>
     <script src="airlinerModel.js"></script>
+    <script src="characterModel.js"></script>
+    <script src="cityModel.js"></script>
     <script src="flightmodel.js"></script>
 
     <div id="loading"><div class="t">JET SIMULATOR</div><div class="s" id="loadmsg">BUILDING THE AIRPORT</div></div>
@@ -70,6 +75,7 @@
     <div id="gate"></div>
     <div id="warn"></div>
     <div id="prompt"></div>
+    <div id="notice"></div>
     <div id="error"></div>
 
     <script type="importmap">
@@ -87,11 +93,23 @@
         import { Reflector } from 'three/addons/objects/Reflector.js';
         import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
         import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
         import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-        import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
-        import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
         import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+        import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+        import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+        // A lamp that is switched off must not cost anything. The renderer works every
+        // light in the scene into the shade of every pixel, lit or not, and on an
+        // ordinary laptop graphics chip that was more than half of a frame in broad
+        // daylight. So the lighting step is told to skip a light that contributes
+        // nothing. The number of lights stays as it is (changing it makes the renderer
+        // rebuild every shader on screen, which stalls the game), so there are no
+        // stalls: a lamp that is off simply costs nothing, and one that is on lights.
+        THREE.ShaderChunk.lights_fragment_begin = THREE.ShaderChunk.lights_fragment_begin.split(
+            'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );'
+        ).join('if ( dot( directLight.color, directLight.color ) > 0.0 ) RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );');
 
         console.log('build: AIRPORT-1'); // cache check: the console must say AIRPORT-1
 
@@ -103,6 +121,7 @@
         // the other game files are plain scripts, which load from file:// as well;
         // they need the three.js classes as globals
         window.THREE = THREE; window.Sky = Sky; window.Reflector = Reflector; window.GLTFLoader = GLTFLoader;
+        window.mergeGeometries = mergeGeometries;
         const loadScript = (src) => new Promise((ok, fail) => {
             const s = document.createElement('script');
             s.src = src;
@@ -122,6 +141,7 @@
         renderer.setSize(stage.clientWidth, Math.max(1, stage.clientHeight));
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.shadowMap.autoUpdate = false;             // shadows are drawn once per frame, on request (see render)
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 0.55;
@@ -129,13 +149,28 @@
 
         // ---------- post-processing: ambient occlusion, bloom, optional depth of
         // field, then exposure / colour grading (HDR until the final output pass)
-        const GradeShader = {            uniforms: { tDiffuse: { value: null }, uSat: { value: 1.12 }, uContrast: { value: 1.06 }, uVig: { value: 0.3 }, uAber: { value: 0.004 } },
+        // The last step before the output does three jobs in one pass over the
+        // picture: lays the softening of the depth of field where it is wanted,
+        // darkens the creases with the ambient occlusion, and grades the colour.
+        const GradeShader = {            uniforms: { tDiffuse: { value: null }, tShade: { value: null }, tSoft: { value: null }, tDepth: { value: null },
+                                                uAO: { value: 1 }, uDOF: { value: 0 }, uNear: { value: 0.5 }, uFar: { value: 40000 }, uFocus: { value: 6 }, uAperture: { value: 0.00007 }, uMaxblur: { value: 0.0035 },
+                                                uSat: { value: 1.12 }, uContrast: { value: 1.06 }, uVig: { value: 0.3 }, uAber: { value: 0.004 } },
             vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-            fragmentShader: `varying vec2 vUv; uniform sampler2D tDiffuse; uniform float uSat, uContrast, uVig, uAber;
+            fragmentShader: `#include <packing>
+                varying vec2 vUv;
+                uniform sampler2D tDiffuse, tShade, tSoft, tDepth;
+                uniform float uAO, uDOF, uNear, uFar, uFocus, uAperture, uMaxblur, uSat, uContrast, uVig, uAber;
                 void main() {
                     vec2 d = vUv - 0.5; float r2 = dot(d, d);
                     vec2 off = d * r2 * uAber;                       // slight lens colour fringing in the corners
                     vec3 c = vec3(texture2D(tDiffuse, vUv + off).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv - off).b);
+                    if (uAO > 0.5) c *= texture2D(tShade, vUv).r;   // contact shadows
+                    if (uDOF > 0.5) {                                // what is out of focus is softened, the rest left crisp
+                        float z = perspectiveDepthToViewZ(texture2D(tDepth, vUv).x, uNear, uFar);
+                        float k = clamp(abs((uFocus + z) * uAperture) / uMaxblur, 0.0, 1.0);
+                        k = k * k * (3.0 - 2.0 * k);
+                        if (k > 0.002) c = mix(c, vec3(texture2D(tSoft, vUv + off).r, texture2D(tSoft, vUv).g, texture2D(tSoft, vUv - off).b), k);
+                    }
                     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
                     c = mix(vec3(l), c, uSat);                        // colour grading
                     c = (c - 0.18) * uContrast + 0.18;
@@ -145,28 +180,211 @@
         };
         const composer = new EffectComposer(renderer);
         const renderPass = new RenderPass(scene, camera);
-        // SSAOPass does not draw the scene: it shades the picture the render pass
-        // produced, so that pass must stay on in front of it.
-        const ssaoPass = new SSAOPass(scene, camera, stage.clientWidth, stage.clientHeight);
-        ssaoPass.kernelRadius = 1.2;                           // metres
-        ssaoPass.minDistance = 0.02; ssaoPass.maxDistance = 1.6; // creases from 2 cm deep up to 1.6 m
+        // The picture pass keeps its depth in a texture, and the effects below read
+        // that. The library's own ambient-occlusion and depth-of-field effects each
+        // drew the whole scene in again to measure depth, so everything on screen
+        // was drawn three or four times per frame; now it is drawn once.
+        let frameDepth = null;
+        const drawPicture = renderPass.render.bind(renderPass);
+        renderPass.render = (r, write, read) => { drawPicture(r, write, read); frameDepth = read.depthTexture; gradePass.uniforms.tDepth.value = frameDepth; };
+        const VERT = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }';
+        const fullScreen = (fragment, uniforms) => new THREE.ShaderMaterial({ vertexShader: VERT, fragmentShader: fragment, uniforms, depthTest: false, depthWrite: false });
+
+        // Ambient occlusion: contact shadows where surfaces meet, worked out from
+        // the depth alone (a surface's slope from its neighbours' depth), at half
+        // the picture's size, then softened. Costs two small passes over a quarter
+        // of the pixels, instead of a second drawing of the whole scene. It writes
+        // only its own little picture, which the grading step then lays on.
+        class AmbientOcclusionPass extends Pass {
+            constructor() {
+                super();
+                this.needsSwap = false;                  // it does not touch the picture itself
+                this.raw = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false });
+                this.soft = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false });
+                this.shade = fullScreen(`
+                    #include <packing>
+                    varying vec2 vUv;
+                    uniform sampler2D tDepth;
+                    uniform vec2 uTexel;
+                    uniform mat4 uProj;
+                    uniform float uNear, uFar, uRadius, uStrength, uBias;
+                    float depthAt(vec2 uv) { return perspectiveDepthToViewZ(texture2D(tDepth, uv).x, uNear, uFar); }
+                    vec3 place(vec2 uv, float z) { return vec3((uv * 2.0 - 1.0) / vec2(uProj[0][0], uProj[1][1]) * -z, z); }
+                    void main() {
+                        float z = depthAt(vUv);
+                        vec3 P = place(vUv, z);
+                        // the slope of the surface from the neighbours' depth. At an edge the
+                        // neighbour on this side of it is used, so a step does not tilt it.
+                        vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);
+                        float zr = depthAt(vUv + dx), zl = depthAt(vUv - dx), zu = depthAt(vUv + dy), zd = depthAt(vUv - dy);
+                        vec3 N = normalize(cross(abs(zr - z) < abs(zl - z) ? place(vUv + dx, zr) - P : P - place(vUv - dx, zl),
+                                                 abs(zu - z) < abs(zd - z) ? place(vUv + dy, zu) - P : P - place(vUv - dy, zd)));
+                        // the radius in metres, as far as it reaches in pixels at this depth
+                        float reach = min(uRadius * uProj[1][1] / max(-z, 0.1) * 0.5 / uTexel.y, 40.0);
+                        vec2 step = uTexel * reach;
+                        float turn = fract(dot(floor(gl_FragCoord.xy), vec2(0.75487766, 0.56984029))) * 6.2832;
+                        float shaded = 0.0;
+                        for (int i = 0; i < 16; i++) {
+                            float f = (float(i) + 0.5) / 16.0, a = float(i) * 2.39996 + turn;
+                            vec2 uv = vUv + vec2(cos(a), sin(a)) * sqrt(f) * step;
+                            vec3 d = place(uv, depthAt(uv)) - P;
+                            float dist = length(d);
+                            shaded += clamp(dot(N, d / max(dist, 1e-5)) - uBias, 0.0, 1.0) * (1.0 - smoothstep(uRadius * 0.25, uRadius, dist));
+                        }
+                        gl_FragColor = vec4(vec3(clamp(1.0 - shaded / 16.0 * uStrength, 0.0, 1.0)), 1.0);
+                    }`, { tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uProj: { value: new THREE.Matrix4() },
+                         uNear: { value: 0.5 }, uFar: { value: 40000 }, uRadius: { value: 1.2 }, uStrength: { value: 1.25 }, uBias: { value: 0.07 } });
+                this.blur = fullScreen(`
+                    varying vec2 vUv;
+                    uniform sampler2D tShade;
+                    uniform vec2 uTexel;
+                    void main() {
+                        vec4 c = vec4(0.0);
+                        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) c += texture2D(tShade, vUv + (vec2(float(x), float(y)) - 1.5) * uTexel);
+                        gl_FragColor = c * 0.0625;
+                    }`, { tShade: { value: this.raw.texture }, uTexel: { value: new THREE.Vector2() } });
+                this.quad = new FullScreenQuad(this.shade);
+            }
+            setSize(w, h) {
+                w = Math.max(1, w >> 1); h = Math.max(1, h >> 1);
+                this.raw.setSize(w, h); this.soft.setSize(w, h);
+                this.shade.uniforms.uTexel.value.set(1 / w, 1 / h);
+                this.blur.uniforms.uTexel.value.set(1 / w, 1 / h);
+            }
+            render(renderer) {
+                const u = this.shade.uniforms;
+                u.tDepth.value = frameDepth; u.uProj.value.copy(camera.projectionMatrix); u.uNear.value = camera.near; u.uFar.value = camera.far;
+                this.quad.material = this.shade;
+                renderer.setRenderTarget(this.raw); renderer.clear(); this.quad.render(renderer);
+                this.quad.material = this.blur;
+                renderer.setRenderTarget(this.soft); renderer.clear(); this.quad.render(renderer);
+            }
+        }
+
+        // Depth of field: what is out of focus is softened. The softening is worked
+        // out at half the picture's size into its own little picture; the grading
+        // step lays it over the sharp one only where it is wanted, so whatever is
+        // in focus stays crisp.
+        class DepthOfFieldPass extends Pass {
+            constructor() {
+                super();
+                this.needsSwap = false;                  // it does not touch the picture itself
+                this.soften = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false, type: THREE.HalfFloatType });
+                this.blur = fullScreen(`
+                    #include <packing>
+                    varying vec2 vUv;
+                    uniform sampler2D tColor, tDepth;
+                    uniform float uFocus, uAspect, uAperture, uMaxblur, uNear, uFar;
+                    void main() {
+                        vec2 ratio = vec2(1.0, uAspect);
+                        float z = perspectiveDepthToViewZ(texture2D(tDepth, vUv).x, uNear, uFar);
+                        vec2 r = vec2(clamp((uFocus + z) * uAperture, -uMaxblur, uMaxblur)) * 0.4;   // how far out of focus, and on which side; the softening reaches two fifths of that
+                        vec4 c = texture2D(tColor, vUv);
+                        for (int ring = 1; ring <= 2; ring++) {
+                            float k = ring == 1 ? 1.0 : 0.55;
+                            for (int i = 0; i < 6; i++) {
+                                float a = 1.0472 * float(i) + 0.5236 * float(ring);
+                                c += texture2D(tColor, vUv + vec2(cos(a), sin(a)) * ratio * r * k);
+                            }
+                        }
+                        gl_FragColor = c / 13.0;
+                    }`, { tColor: { value: null }, tDepth: { value: null }, uFocus: { value: 6 }, uAspect: { value: 1.78 }, uAperture: { value: 0.00007 },
+                         uMaxblur: { value: 0.0035 }, uNear: { value: 0.5 }, uFar: { value: 40000 } });
+                this.quad = new FullScreenQuad(this.blur);
+            }
+            setSize(w, h) {
+                this.soften.setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
+                this.blur.uniforms.uAspect.value = w / h;
+            }
+            render(renderer, writeBuffer, readBuffer) {
+                const b = this.blur.uniforms;
+                b.tColor.value = readBuffer.texture; b.tDepth.value = frameDepth; b.uNear.value = camera.near; b.uFar.value = camera.far;
+                this.quad.material = this.blur;
+                renderer.setRenderTarget(this.soften); renderer.clear(); this.quad.render(renderer);
+            }
+        }
+
+        const aoPass = new AmbientOcclusionPass();
         const bloomPass = new UnrealBloomPass(new THREE.Vector2(stage.clientWidth, stage.clientHeight), 0.26, 0.35, 2.2);
-        const bokehPass = new BokehPass(scene, camera, { focus: 6.0, aperture: 0.00012, maxblur: 0.006, width: stage.clientWidth, height: stage.clientHeight });
-        bokehPass.enabled = false;
+        // the glow is worked out from a quarter of the picture: it has no fine detail,
+        // and its largest step cost more than everything else in the effects put together
+        const bloomResize = bloomPass.setSize.bind(bloomPass);
+        bloomPass.setSize = (w, h) => bloomResize(Math.max(1, w >> 1), Math.max(1, h >> 1));
+        const dofPass = new DepthOfFieldPass();
+        dofPass.enabled = false;
         const gradePass = new ShaderPass(GradeShader);
+        gradePass.uniforms.tShade.value = aoPass.soft.texture;       // the contact shadows
+        gradePass.uniforms.tSoft.value = dofPass.soften.texture;     // the softened picture
+        gradePass.uniforms.tDepth.value = null;                      // the picture's own depth, set once a frame
         const outputPass = new OutputPass();
-        composer.addPass(renderPass); composer.addPass(ssaoPass); composer.addPass(bloomPass);
-        composer.addPass(bokehPass); composer.addPass(gradePass); composer.addPass(outputPass);
-        let postLevel = 2;                                          // 2 full, 1 without ambient occlusion, 0 off
+        const fxaaPass = new ShaderPass(FXAAShader);      // softens the edges of a picture drawn at reduced resolution
+        fxaaPass.enabled = false;
+        composer.addPass(renderPass); composer.addPass(aoPass); composer.addPass(bloomPass);
+        composer.addPass(dofPass); composer.addPass(gradePass); composer.addPass(outputPass); composer.addPass(fxaaPass);
+        // ---------- effects level and adaptive quality ----------
+        // 2: ambient occlusion, depth of field, glow and colour grading.
+        // 1: glow and colour grading.   0: none.
+        // The game also looks after its own speed. When frames get slow, the ambient
+        // occlusion and depth of field go first; then the picture is drawn at a lower
+        // resolution and scaled up (the interface stays sharp). It looks at this
+        // several times a second, so slow frames are not endured for long, and it
+        // sharpens again only once the picture has been steady for a while. P
+        // chooses the level by hand.
+        let postLevel = 2, postChosen = 2;                // the level in use, and the level asked for
+        let renderScale = 1;                              // 1 = full resolution, 0.5 = a quarter of the pixels
+        const perf = { ms: 16.7, timer: 0, last: 0, on: true, calm: 0 };
+        const pixelBase = Math.min(window.devicePixelRatio || 1, 1.5);
+        const noticeEl = $('notice');
+        let noticeTimer = 0;
+        const notice = (text) => {
+            noticeEl.textContent = text;
+            noticeEl.style.display = 'block';
+            clearTimeout(noticeTimer);
+            noticeTimer = setTimeout(() => { noticeEl.style.display = 'none'; }, 7000);
+        };
         const applyPost = () => {
             const w = stage.clientWidth, h = Math.max(1, stage.clientHeight);
-            composer.setSize(w, h);
-            ssaoPass.setSize(w, h);
-            ssaoPass.enabled = postLevel >= 2;
+            renderer.setPixelRatio(pixelBase * renderScale);
+            renderer.setSize(w, h);
+            composer.setPixelRatio(pixelBase * renderScale);
+            composer.setSize(w, h);                      // sizes every pass in drawing pixels
+            // the picture's depth is kept in a texture alongside it; new ones at the new size
+            for (const t of [composer.renderTarget1, composer.renderTarget2]) {
+                if (t.depthTexture) t.depthTexture.dispose();
+                t.depthTexture = new THREE.DepthTexture(t.width, t.height, THREE.UnsignedIntType);
+            }
+            frameDepth = composer.renderTarget1.depthTexture;
+            aoPass.enabled = postLevel >= 2;
+            gradePass.uniforms.uAO.value = aoPass.enabled ? 1 : 0;
             bloomPass.enabled = postLevel > 0;
             gradePass.enabled = postLevel > 0;
+            fxaaPass.enabled = postLevel === 0 ? false : renderScale < 0.95;
+            fxaaPass.material.uniforms.resolution.value.set(1 / (w * pixelBase * renderScale), 1 / (h * pixelBase * renderScale));
         };
         applyPost();
+        // ms: the time since the previous frame
+        const keepSmooth = (ms) => {
+            if (!perf.on || ms > 250) return;            // a hitch such as switching windows: ignore
+            perf.ms += (ms - perf.ms) * 0.1;             // smoothed frame time
+            perf.timer += ms;
+            perf.calm = Math.max(0, perf.calm - ms);
+            if (perf.timer < 700) return;                // look at it several times a second
+            perf.timer = 0;
+            if (perf.ms > 21) {                          // under about 48 frames a second
+                if (postLevel > Math.min(1, postChosen)) {
+                    postLevel = 1;
+                    applyPost();
+                    notice('Ambient occlusion and depth of field were switched off to keep the game smooth. Press P to change.');
+                } else if (renderScale > 0.5) {
+                    renderScale = Math.max(0.5, renderScale - (perf.ms > 34 ? 0.2 : 0.1));   // the slower it is, the further down in one go
+                    applyPost();
+                }
+                perf.calm = 6000;                        // stay there: sharpening again at once would only pump up and down
+            } else if (perf.ms <= 17.6 && renderScale < 1 && perf.calm <= 0) {   // keeping up with the display, and settled: sharpen again
+                renderScale = Math.min(1, renderScale + 0.05);
+                applyPost();
+            }
+        };
 
         // ---------- shared namespace ----------
         // The world, city, player and aircraft code lives in plain script files that are loaded further down.
@@ -206,7 +424,10 @@
         let mode = 'foot';                  // 'foot' until a plane is boarded
         let active = null;                 // the plane being flown
         let airbrakeOn = false;
-        let camDist = 6, camYaw = -Math.PI / 2, camPitch = 0.28;   // walking camera
+        let camDist = 6, camYaw = Math.PI / 2, camPitch = 0.28;    // walking camera: starts behind you, looking at Terminal 1
+        let camArm = 6;                    // its current length: camDist, shortened by obstacles
+        let camFY = 0;                     // the height it follows: the player's, reached with a little give
+        const camPushSmooth = new THREE.Vector3();   // how far it has been slid out of an aircraft
         let flyYaw = 0, flyPitch = 0;                                 // free look while flying, relative to the aircraft
         let dragging = false, lastX = 0, lastY = 0;
         window.addEventListener('keydown', (e) => {
@@ -217,7 +438,12 @@
             if (e.code === 'KeyH') $('help').style.display = $('help').style.display === 'none' ? 'block' : 'none';
             else if (e.code === 'KeyT') { dayNight.hours = (dayNight.hours + 3) % 24; }
             else if (e.code === 'KeyV') { dayNight.raining = !dayNight.raining; }
-            else if (e.code === 'KeyP') { postLevel = (postLevel + 2) % 3; applyPost(); }
+            else if (e.code === 'KeyP') {
+                postChosen = (postChosen + 2) % 3;                // full, off, glow, full ...
+                postLevel = postChosen;
+                applyPost();
+                notice(['Effects off', 'Glow and colour grading', 'All effects: ambient occlusion, depth of field, glow'][postLevel]);
+            }
             else if (e.code === 'Enter' && mode === 'fly') { resetMission(); }
             else if (e.code === 'KeyE') boardOrLeave();
             else if (mode !== 'fly' || !fm) return;
@@ -263,25 +489,40 @@
         const entryWorld = (p, out) => p.group.localToWorld(out.copy(p.entry));
         const _e = new THREE.Vector3();
 
+        // Boarding: Ryan walks the last few metres to the doorway and climbs in.
+        // Stepping out: he appears at the door and walks clear before control returns.
+        let boarding = null;     // { plane, x, z, t }: the doorway he is walking to
+        let stepping = null;     // seconds left of walking clear after stepping out
+        const _look = new THREE.Vector3();
+
+        const nearestPlane = () => {
+            let best = null, bd = 4.6;
+            for (const p of planes) {
+                const d = Math.hypot(entryWorld(p, _e).x - player.pos.x, _e.z - player.pos.z);
+                if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        };
+
         function boardOrLeave() {
+            if (boarding) return;
             if (mode === 'foot') {
-                let best = null, bd = 4.2;
-                for (const p of planes) {
-                    const d = Math.hypot(entryWorld(p, _e).x - player.pos.x, _e.z - player.pos.z);
-                    if (d < bd) { bd = d; best = p; }
-                }
+                const best = nearestPlane();
                 if (!best) return;
-                active = best;
-                airbrakeOn = false;
-                mode = 'fly';
-                player.group.visible = false;
-                camDist = chaseDist(best); flyYaw = 0; flyPitch = 0;
+                // the doorway: just outside the fuselage, level with the door
+                const r = best.bodyCircles[0].r, sideX = Math.sign(best.entry.x);
+                const door = best.group.localToWorld(new THREE.Vector3(sideX * (r + 0.32), 0, best.entry.z));
+                const glance = best.group.localToWorld(new THREE.Vector3(sideX * (r - 0.6), 0, best.entry.z));
+                boarding = { plane: best, x: door.x, z: door.z, lx: glance.x, lz: glance.z, t: 0 };
             } else if (active && active.fm.onGround && (active.fm.out.speed || 0) < 1.5 && !active.fm.crashed) {
                 const e = entryWorld(active, new THREE.Vector3());
-                player.place(e.x, e.z, planeHeading(active) + Math.PI);  // beside the door, facing the plane
-                player.group.visible = true;
+                const h = planeHeading(active), side = active.def.side;      // facing out from the fuselage
+                const outward = Math.atan2(-side * Math.cos(h), side * Math.sin(h));
+                player.place(e.x, e.z, outward);
+                player.setVisible(true);
+                stepping = 1.0;
                 mode = 'foot';
-                camDist = 6; camPitch = 0.28; camYaw = planeHeading(active) + Math.PI;
+                camDist = 6; camPitch = 0.28; camYaw = outward;
                 active.lamp.intensity = 0;
                 active = null;
             }
@@ -300,31 +541,83 @@
         const nearestCam = () => (mode === 'fly' && active ? Math.max(8, active.def.length * 0.3) : 2.5);
 
         function footColliders() {
-            const out = W.colliders;
+            const out = W.colliders.slice();                 // a fresh list: the shared one must not grow every frame
             for (const p of planes) {
                 for (const c of p.bodyCircles) {
                     const w = p.group.localToWorld(new THREE.Vector3(0, 0, c.z));
-                    out.push({ x: w.x, z: w.z, r: c.r });
+                    out.push({ x: w.x, z: w.z, r: c.r, top: p.fm.pos.y + 1.6 });
                 }
             }
             return out;
         }
 
+        // The third-person camera keeps out of walls: its arm is shortened to the
+        // first tall wall between the player's head and it. (Aircraft are dealt
+        // with separately, by sliding the camera out to their skin.)
+        function clearCamera(maxD, dirX, dirZ, headY, rise) {
+            let d = maxD;
+            for (const c of footColliders()) {
+                if (c.open || c.r !== undefined || c.top < headY + rise * 0.5) continue;   // open doors, aircraft, low enough to look over
+                let t0 = 0, t1 = 1;
+                for (const [p, l, lo, hi] of [[player.pos.x, dirX * d, c.minX - 0.4, c.maxX + 0.4], [player.pos.z, dirZ * d, c.minZ - 0.4, c.maxZ + 0.4]]) {
+                    if (Math.abs(l) < 1e-6) { if (p < lo || p > hi) t0 = 2; }
+                    else { let a = (lo - p) / l, b = (hi - p) / l; if (a > b) { const k = a; a = b; b = k; } t0 = Math.max(t0, a); t1 = Math.min(t1, b); }
+                }
+                if (t0 <= t1 && t0 > 0 && t0 < 1) d = Math.min(d, Math.max(0.9, t0 * d - 0.35));
+            }
+            return d;
+        }
+        const camPush = new THREE.Vector3();
+        const _a = new THREE.Vector3(), _b = new THREE.Vector3();
+        // Each aircraft's body is a capsule along its fuselage. If the camera would sit
+        // inside one, it is slid out sideways to the skin, on the player's side.
+        function pushOutOfAircraft(camY) {
+            camPush.set(0, 0, 0);
+            for (const p of planes) {
+                const cs = p.bodyCircles;
+                if (p.fm.pos.y + 2.4 < camY) continue;                     // the camera is above this aircraft
+                _a.set(0, 0, cs[0].z); p.group.localToWorld(_a);
+                _b.set(0, 0, cs[cs.length - 1].z); p.group.localToWorld(_b);
+                const ex = _b.x - _a.x, ez = _b.z - _a.z, len2 = ex * ex + ez * ez || 1;
+                const t = THREE.MathUtils.clamp(((camera.position.x - _a.x) * ex + (camera.position.z - _a.z) * ez) / len2, 0, 1);
+                const px = _a.x + ex * t, pz = _a.z + ez * t;              // the nearest point on the fuselage line
+                const dx = camera.position.x - px, dz = camera.position.z - pz, dd = Math.hypot(dx, dz), rr = cs[0].r * 1.55 + 0.3;
+                if (dd >= rr) continue;
+                let nx = dd > 1e-3 ? dx / dd : -ez / Math.sqrt(len2), nz = dd > 1e-3 ? dz / dd : ex / Math.sqrt(len2);
+                if (nx * (player.pos.x - px) + nz * (player.pos.z - pz) < 0) { nx = -nx; nz = -nz; }   // the player's side
+                camPush.set(px + nx * rr - camera.position.x, 0, pz + nz * rr - camera.position.z);
+                return;
+            }
+        }
+
         // ---------- interface text ----------
-        const HELP_FOOT = 'W A S D   walk      SHIFT  run\nDrag mouse  look    Scroll  zoom\nE  board a nearby aircraft\n\nT  time +3 h    V  rain    P  effects    H  hide this';
+        const HELP_FOOT = 'W A S D   walk      SHIFT  run      SPACE  jump\nDrag mouse  look    Scroll  zoom\nE  board a nearby aircraft\n\nT  time +3 h    V  rain    P  effects    H  hide this';
         const HELP_FLY = 'UP / DOWN     nose down / nose up\nLEFT / RIGHT  roll\nA / D         rudder (steers on the ground)\nW / S         throttle    also PgUp / PgDn\nF / Shift+F   flaps        B  airbrake\nG or L        gear         C  canopy (Hornet)\nSPACE  wheel brakes    R  thrust reversers\nENTER  restart the gate run    E  get out (parked)';
         $('help').textContent = HELP_FOOT;
 
+        let hudFrame = 0;
         function updateHud() {
+            // Each change to the page's text makes the browser lay it out out again,
+            // so the writing is done a few times a second rather than every frame.
+            // Only the gate marker, which has to track smoothly, is written every
+            // frame. (While the game is being checked frame by frame, nothing waits.)
+            if (mode === 'fly' && !debug.paused && (hudFrame++ & 3) !== 0) {
+                const g = MISSION.gates[MISSION.index];
+                if (g && !MISSION.done && $('gate').style.display !== 'none') {
+                    const v = g.mesh.position.clone().project(camera);
+                    const w = stage.clientWidth, h = stage.clientHeight;
+                    let x = (v.x + 1) / 2 * w, y = (1 - v.y) / 2 * h;
+                    if (v.z > 1) { x = w - x; y = h - y; }
+                    $('gate').style.left = THREE.MathUtils.clamp(x, 30, w - 30) + 'px';
+                    $('gate').style.top = THREE.MathUtils.clamp(y, 262, h - 40) + 'px';
+                }
+                return;
+            }
             const show = (el, on) => { el.style.display = on ? 'block' : 'none'; };
             if (mode === 'foot') {
                 show($('readout'), false); show($('status'), false); show($('info'), false); show($('mission'), false); show($('warn'), false);
                 $('gate').style.display = 'none';
-                let best = null, bd = 4.2;
-                for (const p of planes) {
-                    const d = Math.hypot(entryWorld(p, _e).x - player.pos.x, _e.z - player.pos.z);
-                    if (d < bd) { bd = d; best = p; }
-                }
+                const best = boarding ? null : nearestPlane();
                 show($('prompt'), !!best);
                 if (best) $('prompt').textContent = 'Press E to board the ' + best.def.name;
                 return;
@@ -385,6 +678,12 @@
                 .map((h) => `${h.object.type}:${h.object.name || h.object.geometry.type} y=${h.point.y.toFixed(3)} dist=${h.distance.toFixed(1)}${h.instanceId !== undefined ? ' inst=' + h.instanceId : ''}`),
             info: () => renderer.info.render,
             post: () => postLevel,
+            quality: () => ({ level: postLevel, chosen: postChosen, scale: +renderScale.toFixed(2), frameMs: +perf.ms.toFixed(1) }),
+            // for checking: the sizes the effects work at, and a way to switch one off for a moment
+            effects: () => ({ dof: dofPass.enabled, soft: [dofPass.soften.width, dofPass.soften.height], ao: [aoPass.raw.width, aoPass.raw.height], depth: frameDepth ? [frameDepth.image.width, frameDepth.image.height] : null, buffer: [renderer.domElement.width, renderer.domElement.height], focus: dofPass.blur.uniforms.uFocus.value, lights: (() => { let n = 0; scene.traverse((o) => { if (o.isLight && o.visible) n++; }); return n; })() }),
+            effect: (name, on) => { if (name === 'dof') dofPass.forced = on; },
+            adaptive: (on) => { perf.on = !!on; },
+            scale: (s) => { renderScale = Math.max(0.5, Math.min(1, s)); applyPost(); },
             step: (dt, n) => { for (let i = 0; i < (n || 1); i++) simulate(dt || 1 / 60); },
             draw: () => render(),
             key: (code, down) => (down ? keys.add(code) : keys.delete(code)),
@@ -400,6 +699,7 @@
                 const e = entryWorld(p, new THREE.Vector3());
                 player.place(e.x, e.z, 0);
                 boardOrLeave();
+                for (let k = 0; k < 420 && boarding; k++) simulate(1 / 60);   // he walks the last metres to the doorway
                 return mode;
             },
             leave: () => boardOrLeave(),
@@ -418,6 +718,23 @@
                 camDist = chaseDist(active);
             },
             tune: (o) => Object.assign(dayNight.tune, o),
+            // scripted walking for checking the animation: a world heading (0 faces -Z) and speed
+            walk: (heading, speed) => { player.auto = speed > 0 ? { heading, speed } : null; },
+            jump: () => { player.queued = 0.2; },
+            doors: () => W.doors,
+            player: () => player,
+            planes: () => planes,
+            entry: (i) => { const e = entryWorld(planes[i], new THREE.Vector3()); return { x: e.x, z: e.z }; },
+            // one pose of the gait at an exact phase, with the speed already settled
+            pose: (phase, speed) => {
+                player.auto = { heading: player.heading, speed };
+                player.speed = speed;                            // skip the run-up
+                player.phase = phase;
+                simulate(1 / 60);
+                player.phase = phase;                            // the frame moved it on: redo that frame in zero time
+                simulate(0);
+            },
+            still: (on) => { dayNight.speed = on ? 0 : 1 / 180; },
             // every joint currently deflected: name -> [clip it moved on, signed degrees in that clip's direction]
             rig: (i) => {
                 const p = planes[i], out = {};
@@ -439,7 +756,7 @@
             },
             state: () => ({
                 mode, active: active ? active.def.id : null,
-                player: { x: player.pos.x, z: player.pos.z, heading: player.heading },
+                player: { x: player.pos.x, z: player.pos.z, heading: player.heading, speed: player.speed, y: +player.pos.y.toFixed(3), airborne: !player.onGround, vy: +player.vy.toFixed(2), opacity: +player.opacity.toFixed(2), boarding: !!boarding, character: !!player.model },
                 planes: planes.map((p) => ({ id: p.def.id, x: p.fm.pos.x, y: p.fm.pos.y, z: p.fm.pos.z, baseY: p.group.position.y,
                     speed: p.fm.out.speed || 0, agl: p.fm.out.agl || 0, crashed: p.fm.crashed, reason: p.fm.crashReason,
                     roll: p.fm.out.roll || 0, pitch: p.fm.out.pitch || 0, heading: p.fm.out.heading || 0, load: p.fm.out.load || 0,
@@ -504,74 +821,140 @@
                 camera.updateProjectionMatrix();
                 dayNight.dustAllowed = o.agl < 150;           // motes hang in the air near the ground
                 dayNight.update(dt, active.group.position, 230 + o.speed * 1.6);
-                bokehPass.enabled = false;
+                dofPass.enabled = false;
+                gradePass.uniforms.uDOF.value = 0;
+                player.tick(dt);                              // finishes the climb-in while the camera moves to the cockpit
             } else {
                 dayNight.dustAllowed = false;                 // close to the camera, motes would only blur
-                player.update(dt, { forward: held('KeyW') - held('KeyS'), strafe: held('KeyD') - held('KeyA') }, held('ShiftLeft') || held('ShiftRight'), camYaw, footColliders());
-                const cp = Math.max(0.06, camPitch), d = camDist;
+                let move = { forward: held('KeyW') - held('KeyS'), strafe: held('KeyD') - held('KeyA') }, run = held('ShiftLeft') || held('ShiftRight'), auto = null;
+                const near = boarding ? boarding.plane : nearestPlane();
+                // he glances at the aircraft he is standing beside or walking up to
+                player.lookTarget = boarding ? _look.set(boarding.lx, 1.5, boarding.lz) : (near ? entryWorld(near, _look).setY(1.5) : null);
+                if (boarding) {                               // last few metres up to the doorway, then climb in
+                    const dx = boarding.x - player.pos.x, dz = boarding.z - player.pos.z;
+                    boarding.t += dt;
+                    if (Math.hypot(dx, dz) < 0.45 || boarding.t > 6) {
+                        boarding = null;
+                        player.setVisible(false);
+                        mode = 'fly';
+                        active = near;
+                        airbrakeOn = false;
+                        camDist = chaseDist(active); flyYaw = 0; flyPitch = 0;
+                        setHelp();
+                    } else auto = { heading: Math.atan2(-dx, -dz), speed: 1.45 };
+                    move = { forward: 0, strafe: 0 }; run = false;
+                } else if (stepping !== null) {               // a couple of steps clear of the aircraft after getting out
+                    stepping -= dt;
+                    if (stepping <= 0 || held('KeyW') || held('KeyA') || held('KeyS') || held('KeyD')) stepping = null;
+                    else auto = { heading: player.heading, speed: 1.3 };
+                    move = { forward: 0, strafe: 0 }; run = false;
+                }
+                const cols = footColliders();
+                player.update(dt, move, run, camYaw, cols, auto, !stepping && held('Space'));   // Space: a jump with the feet on the ground
+                const cp = Math.max(0.06, camPitch), rise = Math.sin(cp);
+                // the camera keeps out of walls (smoothly, so passing one does not jump)
+                const free = clearCamera(camDist, Math.sin(camYaw), Math.cos(camYaw), player.pos.y + 1.5, rise * camDist);
+                camArm += (free - camArm) * Math.min(1, dt * (free < camArm ? 30 : 4));
+                const d = Math.max(0.9, camArm);
+                // it follows a jump with a little give rather than snapping to it
+                camFY += (player.pos.y - camFY) * Math.min(1, dt * 5);
                 camera.position.set(
                     player.pos.x + Math.sin(camYaw) * Math.cos(cp) * d,
-                    Math.max(0.5, player.pos.y + 1.6 + Math.sin(cp) * d),
+                    Math.max(0.5, camFY + 1.6 + Math.sin(cp) * d),
                     player.pos.z + Math.cos(camYaw) * Math.cos(cp) * d);
+                // ... and out of aircraft bodies, to which it is slid along smoothly
+                const wasPushed = camPush.lengthSq() > 1e-6;
+                pushOutOfAircraft(camera.position.y);
+                const kp = Math.min(1, dt * (wasPushed ? 30 : 10));
+                camPushSmooth.x += (camPush.x - camPushSmooth.x) * kp;
+                camPushSmooth.z += (camPush.z - camPushSmooth.z) * kp;
+                camera.position.x += camPushSmooth.x;
+                camera.position.z += camPushSmooth.z;
                 camera.up.set(0, 1, 0);
-                camera.lookAt(player.pos.x, player.pos.y + 1.5, player.pos.z);
+                camera.lookAt(player.pos.x, camFY + 1.5, player.pos.z);
                 camera.fov += (62 - camera.fov) * Math.min(1, dt * 3);
                 camera.updateProjectionMatrix();
                 dayNight.update(dt, player.pos, 70);
-                bokehPass.enabled = postLevel > 0 && d < 9;          // gentle depth of field when close
-                bokehPass.uniforms.focus.value = d;
+                dofPass.enabled = postLevel > 0 && d < 9 && dofPass.forced !== false;   // gentle depth of field when close
+                dofPass.blur.uniforms.uFocus.value = d;
+                gradePass.uniforms.uDOF.value = dofPass.enabled ? 1 : 0;
+                gradePass.uniforms.uFocus.value = d;
+                gradePass.uniforms.uNear.value = camera.near; gradePass.uniforms.uFar.value = camera.far;
             }
 
             // world housekeeping
             W.night = dayNight.night; W.wetness = dayNight.wet;
             if (W.windStrength) W.windStrength.value = 0.6 + dayNight.wet * 1.6;
             W.applyDayNight();
-            for (const f of W.tick) f(dt);
+            for (const f of W.tick) f(dt, mode === 'fly' && active ? active.group.position : player.pos);
             updateHud();
         }
 
+        let shadowFrame = 0;
         function render() {
+            // Shadows are drawn again whenever the shadow box or the sun has moved on
+            // (otherwise they would slip a frame behind), and for the sake of whatever
+            // is moving: every frame while the game keeps up, every second frame when
+            // frames are long, since they change little in that time. The sun being
+            // down, they are not drawn at all.
+            renderer.shadowMap.needsUpdate = dayNight.sun.intensity > 0.02 && (dayNight.shadowMoved || perf.ms < 26 || (shadowFrame++ & 1) === 0);
             if (postLevel > 0) composer.render(); else renderer.render(scene, camera);
         }
 
         function frame() {
             requestAnimationFrame(frame);
-            if (debug.paused) return;                      // an automated play-through is driving
-            simulate(Math.min(clock.getDelta(), 0.05));
-            render();
+            const now = performance.now();
+            if (!debug.paused) {
+                keepSmooth(now - perf.last);
+                simulate(Math.min(clock.getDelta(), 0.05));
+                render();
+            }
+            perf.last = now;
         }
 
         // ---------- start ----------
         (async () => {
             try {
                 $('loadmsg').textContent = 'LOADING SYSTEMS';
-                for (const f of ['aircraft.js', 'player.js', 'world.js', 'city.js', 'sky.js']) await loadScript(f);
+                for (const f of ['aircraft.js', 'player.js', 'world.js', 'airport.js', 'grounds.js', 'terminal.js', 'city.js', 'sky.js']) await loadScript(f);
             } catch (e) { showError(e.message); return; }
             try {
                 $('loadmsg').textContent = 'BUILDING THE AIRPORT';
                 dayNight = new JS.DayNight(scene, renderer);
                 W.build(scene);
                 $('loadmsg').textContent = 'BUILDING THE CITY';
-                JS.City.build(scene);
+                await JS.City.build(scene);
+                JS.City.place(900, 0, 0);
+                W.bake(scene);                                   // a last merge: the suburbs were built after the first
+                W.finishLights(scene);
                 player = new JS.Player();
                 scene.add(player.group);
-                player.place(296, -22, -Math.PI / 2);      // on the apron in front of the hangars, facing them
+                player.place(430, -34, Math.PI / 2);          // on the pavement in front of Terminal 1's middle doors, facing them
             } catch (e) { console.error(e); showError(e.message); return; }
-            $('loadmsg').textContent = 'BRINGING IN THE AIRCRAFT';
+            $('loadmsg').textContent = 'LOADING AIRCRAFT AND CREW';
+            // the game begins once the aircraft and the character have both arrived
+            let pending = 2;
+            const begin = () => {
+                if (--pending > 0) return;
+                if (!planes.length || !player.model) { showError('the aircraft or the character could not be loaded'); return; }
+                for (const p of planes) if (p.lamp) W.spot(p.lamp);
+                // compile shaders and draw one frame behind the loading screen, so the
+                // first frame the player sees is complete
+                try { renderer.compile(scene, camera); simulate(1 / 60); render(); } catch (e) { console.error(e); }
+                $('loading').style.display = 'none';
+                frame();
+            };
+            if (player) player.ready.then((ok) => { if (!ok) showError('the character model could not be loaded'); begin(); });
             JS.Aircraft.load((list) => {
                 planes = list.filter(Boolean);
-                if (!planes.length) { showError('no aircraft could be loaded'); return; }
+                if (!planes.length) showError('no aircraft could be loaded');
                 for (const p of planes) {
                     p.reset(W.spots[JS.Aircraft.DEFS.indexOf(p.def)] || { x: 0, z: 0, heading: 0 });
                     p.place();
                     p.animate(0, { roll: 0, pitch: 0, yaw: 0 }, false);
                     scene.add(p.group);
                 }
-                // compile shaders and draw one frame behind the loading screen, so the
-                // first frame the player sees is complete
-                try { renderer.compile(scene, camera); simulate(1 / 60); render(); } catch (e) { console.error(e); }
-                $('loading').style.display = 'none';
-                frame();
+                begin();
             }, (e) => showError(e.message));
         })();
     </script>

@@ -197,6 +197,7 @@
             this.rigDef = RIGS[def.id];
             const model = gltf.scene;
             model.rotation.y = def.yaw;
+            this.merged = JS.mergeSkinned(model);                    // fewer pieces to draw
             const group = new THREE.Group();
             group.add(model);
             group.updateMatrixWorld(true);
@@ -224,11 +225,24 @@
                 for (const m of mats) {
                     m.envMapIntensity = 1.0;
                     if (/glass|canopy|window/i.test(o.name)) { m.envMapIntensity = 1.6; glass.push(m); }
+                    // Glass that refracts makes the renderer draw the whole scene a second
+                    // time, every frame that the canopy is on screen, just to have something
+                    // to bend. A canopy is thin, curved glass: see-through glass carrying
+                    // the sky's reflection looks the same, and costs nothing extra.
+                    if (m.transmission > 0) {
+                        m.transmission = 0; m.thickness = 0; m.ior = 1.5;
+                        m.transparent = true; m.depthWrite = false;
+                        m.opacity = m.opacity < 0.999 ? m.opacity : 0.3;
+                        m.needsUpdate = true;
+                    }
                 }
             });
             for (const m of glass) m.envMapIntensity = 1.6;
 
             this.group = group;
+            // its lights blink by being switched on and off one by one, and its parts
+            // move with it: the merging of static pieces must leave the lot alone
+            if (JS.World) JS.World.animated.add(group);
             this.model = model;
             this.rig = buildRig(model, gltf);
             this.fm = FlightModel.create(def.model);
@@ -395,6 +409,55 @@
             this.group.quaternion.set(fm.q.x, fm.q.y, fm.q.z, fm.q.w);
         }
     }
+
+    // These models arrive as dozens of small animated pieces, and on a modest
+    // graphics chip every separate piece costs a draw call (measured here at about
+    // 50 microseconds each). Pieces that share a material are combined into one
+    // mesh. The skeleton is untouched, so nothing moves differently: each piece's
+    // own placement is baked into its vertices first, which is what its skinning
+    // acted on anyway. Returns how many pieces were saved.
+    JS.mergeSkinned = function (model) {
+        const merge = window.mergeGeometries;
+        if (!merge) return 0;
+        const groups = new Map();
+        model.traverse((o) => {
+            if (!o.isSkinnedMesh || o.children.length) return;      // a piece with something parented to it stays as it is
+            const g = o.geometry;
+            const key = o.material.uuid + '|' + Object.keys(g.attributes).sort().join(',') + '|' + Object.keys(g.morphAttributes).length + '|' + (g.index ? 'i' : 'n');
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(o);
+        });
+        let saved = 0;
+        for (const list of groups.values()) {
+            if (list.length < 2) continue;
+            const parts = [];
+            for (const m of list) {
+                // (the loader stores the skinning data as skinIndex / skinWeight)
+                const g = m.geometry.clone(), j = g.attributes.skinIndex, w = g.attributes.skinWeight;
+                if (!j || !w) break;
+                if (!(j.array instanceof Uint16Array)) {           // one index and weight type for all the pieces
+                    const a = new Uint16Array(j.count * j.itemSize);
+                    for (let i = 0; i < a.length; i++) a[i] = j.array[i];
+                    g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(a, j.itemSize));
+                }
+                if (!(w.array instanceof Float32Array)) {
+                    const a = new Float32Array(w.count * w.itemSize);
+                    for (let i = 0; i < a.length; i++) a[i] = w.array[i];
+                    g.setAttribute('skinWeight', new THREE.Float32BufferAttribute(a, w.itemSize));
+                }
+                g.applyMatrix4(m.bindMatrix);                       // bake in the piece's own placement
+                parts.push(g);
+            }
+            if (parts.length !== list.length) continue;
+            const geometry = merge(parts, false);
+            if (!geometry) continue;
+            const mesh = new THREE.SkinnedMesh(geometry, list[0].material);
+            mesh.bind(list[0].skeleton, new THREE.Matrix4());
+            for (const m of list) { m.removeFromParent(); saved++; }
+            model.add(mesh);
+        }
+        return saved;
+    };
 
     JS.Aircraft = {
         DEFS,

@@ -188,7 +188,9 @@
             // key light follows the sun; a clouded sky cuts it down
             this.sun.intensity = 2.4 * Math.pow(clamp(elev / 10, 0, 1), 0.65) * (1 - 0.72 * overcast) * tn.sun;
             this.sun.color.copy(PAL.sunLow).lerp(PAL.sunHigh, clamp(elev / 35, 0, 1));
-            this.sun.castShadow = this.sun.intensity > 0.02;
+            // The sun always casts its shadow. Switching that off at night would make
+            // the renderer rebuild every shader, twice a day; the picture pass simply
+            // skips the shadow drawing while the sun is down (see index.html).
             const half = range;
             const sc = this.sun.shadow.camera;
             if (Math.abs(sc.right - half) > 1) {
@@ -199,6 +201,11 @@
             const fx = Math.round(focus.x), fz = Math.round(focus.z);
             this.sun.position.set(fx + sunDir.x * 700, sunDir.y * 700, fz + sunDir.z * 700);
             this.sun.target.position.set(fx, 0, fz);
+            // whether this frame has left the shadows behind: the box has moved on to
+            // another metre, or the sun has moved by about a tenth of a degree
+            const stamp = fx + '|' + fz + '|' + Math.round(sunDir.x * 500) + Math.round(sunDir.y * 500) + Math.round(sunDir.z * 500);
+            this.shadowMoved = stamp !== this.shadowStamp;
+            this.shadowStamp = stamp;
 
             this.moon.intensity = 0.55 * night;
             this.hemi.color.copy(mix3(PAL.hemiSky, day, dusk));
